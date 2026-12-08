@@ -9,25 +9,89 @@ static int error_count = 0;
 static int row_index = 0; // tracks the row of symbol table
 static int in_panic = 0;
 
+// Node structure for building the concrete Parse Tree
+typedef struct ParseNode {
+    char label[256];
+    struct ParseNode **children;
+    int child_count;
+    int child_cap;
+} ParseNode;
+
 // Forward declarations
-static void parse_program(void);
-static void parse_statement(void);
+static ParseNode *parse_program(void);
+static ParseNode *parse_statement(void);
 
-static void parse_declaration_stmt(void);
-static void parse_input_stmt(void);
-static void parse_output_stmt(void);
-static void parse_assignment_stmt(void);
-static void parse_conditional_stmt(void);
-static void parse_iterative_stmt(void);
+static ParseNode *parse_declaration_stmt(void);
+static ParseNode *parse_input_stmt(void);
+static ParseNode *parse_output_stmt(void);
+static ParseNode *parse_assignment_stmt(void);
+static ParseNode *parse_conditional_stmt(void);
+static ParseNode *parse_iterative_stmt(void);
 
-static void parse_expression(void);
-static void parse_or_expr(void);
-static void parse_and_expr(void);
-static void parse_rel_expr(void);
-static void parse_add_expr(void);
-static void parse_mult_expr(void);
-static void parse_unary_expr(void);
-static void parse_primary_expr(void);
+static ParseNode *parse_expression(void);
+static ParseNode *parse_or_expr(void);
+static ParseNode *parse_and_expr(void);
+static ParseNode *parse_rel_expr(void);
+static ParseNode *parse_add_expr(void);
+static ParseNode *parse_mult_expr(void);
+static ParseNode *parse_unary_expr(void);
+static ParseNode *parse_primary_expr(void);
+
+// Creates a new parse tree node with the given rule or terminal label
+static ParseNode *create_node(const char *label) {
+    ParseNode *node = (ParseNode *)malloc(sizeof(ParseNode));
+    if (!node) return NULL;
+    strncpy(node->label, label ? label : "", sizeof(node->label) - 1);
+    node->label[sizeof(node->label) - 1] = '\0';
+    node->children = NULL;
+    node->child_count = 0;
+    node->child_cap = 0;
+    return node;
+}
+
+// Attaches a child node to a parent parse tree node
+static void add_child(ParseNode *parent, ParseNode *child) {
+    if (!parent || !child) return;
+    if (parent->child_count == parent->child_cap) {
+        int new_cap = (parent->child_cap == 0) ? 4 : parent->child_cap * 2;
+        ParseNode **grown = (ParseNode **)realloc(parent->children, (size_t)new_cap * sizeof(ParseNode *));
+        if (!grown) return;
+        parent->children = grown;
+        parent->child_cap = new_cap;
+    }
+    parent->children[parent->child_count++] = child;
+}
+
+// Prints the parse tree recursively to an output file using ASCII branches
+static void print_parse_tree(FILE *out, const ParseNode *node, const char *prefix, int is_last, int is_root) {
+    if (!node) return;
+    if (is_root) {
+        fprintf(out, "%s\n", node->label);
+    } else {
+        fprintf(out, "%s%s%s\n", prefix, is_last ? "`-- " : "|-- ", node->label);
+    }
+
+    char next_prefix[1024];
+    if (is_root) {
+        next_prefix[0] = '\0';
+    } else {
+        snprintf(next_prefix, sizeof(next_prefix), "%s%s", prefix, is_last ? "    " : "|   ");
+    }
+
+    for (int i = 0; i < node->child_count; i++) {
+        print_parse_tree(out, node->children[i], next_prefix, i == node->child_count - 1, 0);
+    }
+}
+
+// Recursively frees all nodes in the parse tree
+static void free_parse_tree(ParseNode *node) {
+    if (!node) return;
+    for (int i = 0; i < node->child_count; i++) {
+        free_parse_tree(node->children[i]);
+    }
+    free(node->children);
+    free(node);
+}
 
 //removes extra spaces/newlines in the symbol table 
 static void trim(char *str) {
@@ -115,6 +179,12 @@ static void advance_parser(void) {
     current_token.line = (row_index < symbol_table_count) ? symbol_table[row_index].line : 1;
 }
 
+// Records current_token.lexeme as a terminal leaf and advances to the next token
+static void consume_as_leaf(ParseNode *parent) {
+    add_child(parent, create_node(current_token.lexeme));
+    advance_parser();
+}
+
 // If a syntax error occurs, skip tokens until a safe delimiter is found
 static void panic_recover(void) {
     in_panic = 1;
@@ -150,6 +220,19 @@ static int match(TokenType expected, const char *err_msg) {
     return 0;
 }
 
+// Matches expected token and attaches its lexeme as a leaf node on success
+static int match_node(ParseNode *parent, TokenType expected, const char *err_msg) {
+    char lex[256];
+    strncpy(lex, current_token.lexeme, sizeof(lex) - 1);
+    lex[sizeof(lex) - 1] = '\0';
+
+    if (match(expected, err_msg)) {
+        add_child(parent, create_node(lex));
+        return 1;
+    }
+    return 0;
+}
+
 static int is_data_type(TokenType t) { //for declaration statement
     return (t == TOK_KW_MEASURE || t == TOK_KW_FRACTION ||
             t == TOK_KW_TRUTH   || t == TOK_KW_TALE     ||
@@ -175,8 +258,19 @@ void parser(const char *symbol_table_file) {
     row_index = 0;
 
     advance_parser(); //checks first token from file
-    parse_program(); //validates all statements until TOK_EOF
+    ParseNode *root = parse_program(); //validates all statements until TOK_EOF
     fclose(st_file);
+
+    FILE *pt_file = fopen("Parse Tree.txt", "w");
+    if (pt_file == NULL) {
+        perror("Parse Tree.txt");
+    } else {
+        print_parse_tree(pt_file, root, "", 1, 1);
+        fclose(pt_file);
+        printf("File \"Parse Tree.txt\" created\n");
+    }
+    free_parse_tree(root);
+
     if (error_count == 0) {
         printf("\nSyntax analysis passed with 0 errors\n");
     } else {
@@ -185,42 +279,47 @@ void parser(const char *symbol_table_file) {
 }
 
 // <program> ::= { <statement> } EOF
-static void parse_program(void) {
+static ParseNode *parse_program(void) {
+    ParseNode *node = create_node("<program>");
     while (current_token.type != TOK_EOF) {
-        parse_statement();
+        add_child(node, parse_statement());
     }
+    add_child(node, create_node("EOF"));
+    return node;
 }
 
 // Checks first token and routes to its corresponding grammar rule
-static void parse_statement(void) {
+static ParseNode *parse_statement(void) {
+    ParseNode *node = create_node("<statement>");
     in_panic = 0;
     switch (current_token.type) {
         case TOK_KW_LET:
-            parse_declaration_stmt();
+            add_child(node, parse_declaration_stmt());
             break;
         case TOK_KW_HEARKEN:
-            parse_input_stmt();
+            add_child(node, parse_input_stmt());
             break;
         case TOK_KW_SPEAK:
-            parse_output_stmt();
+            add_child(node, parse_output_stmt());
             break;
         case TOK_KW_ALAS:
-            parse_conditional_stmt();
+            add_child(node, parse_conditional_stmt());
             break;
         case TOK_KW_WHILST:
-            parse_iterative_stmt();
+            add_child(node, parse_iterative_stmt());
             break;
         case TOK_KW_REPEAT:
-            parse_iterative_stmt();
+            add_child(node, parse_iterative_stmt());
             break;
         case TOK_IDENTIFIER:
-            parse_assignment_stmt();
+            add_child(node, parse_assignment_stmt());
             break;
         default:
             printf("Syntax error on line %d near '%s': Unexpected token in statement.\n",
                    current_token.line,
                    current_token.type == TOK_EOF ? "<EOF>" : current_token.lexeme);
             error_count++;
+            add_child(node, create_node("<syntax_error>"));
             {
                 panic_recover();
                 // contiunues if stopped by a delimiter
@@ -234,181 +333,210 @@ static void parse_statement(void) {
             }
             break;
     }
+    return node;
 }
 
 //statement grammar rules
 
-static void parse_declaration_stmt(void) {
-    advance_parser(); // consumes "let"
+static ParseNode *parse_declaration_stmt(void) {
+    ParseNode *node = create_node("<declaration_stmt>");
+    consume_as_leaf(node); // consumes "let"
 
     if (current_token.type == TOK_KW_LEGION){
-        advance_parser(); //consumes "legion"
+        consume_as_leaf(node); //consumes "legion"
 
-        if (!match(TOK_IDENTIFIER, "Identifier expected after 'legion'."))
-        return;
+        if (!match_node(node, TOK_IDENTIFIER, "Identifier expected after 'legion'."))
+        return node;
 
-        if (!match(TOK_KW_HOLD, "Keyword 'hold' expected after 'legion <identifier>'."))
-        return;
+        if (!match_node(node, TOK_KW_HOLD, "Keyword 'hold' expected after 'legion <identifier>'."))
+        return node;
 
-        parse_expression();
-        match(TOK_PERIOD, "Period (.) expected to terminate statement.");
-        return;
+        add_child(node, parse_expression());
+        match_node(node, TOK_PERIOD, "Period (.) expected to terminate statement.");
+        return node;
     }
 
     if (is_data_type(current_token.type)) {
-        advance_parser();
+        consume_as_leaf(node);
     } else {
-        match(TOK_KW_MEASURE, "Data type (measure, fraction, truth, tale, letter) expected after 'let'.");
-        return;
+        match_node(node, TOK_KW_MEASURE, "Data type (measure, fraction, truth, tale, letter) expected after 'let'.");
+        return node;
     }
 
-    if (!match(TOK_IDENTIFIER, "Identifier expected after data type.")) return;
-    if (!match(TOK_ASSIGN_BE, "Keyword 'be' expected after identifier.")) return;
+    if (!match_node(node, TOK_IDENTIFIER, "Identifier expected after data type.")) return node;
+    if (!match_node(node, TOK_ASSIGN_BE, "Keyword 'be' expected after identifier.")) return node;
 
-    parse_expression(); // reads the value expression
+    add_child(node, parse_expression()); // reads the value expression
 
-    match(TOK_PERIOD, "Period (.) expected to terminate statement.");
+    match_node(node, TOK_PERIOD, "Period (.) expected to terminate statement.");
+    return node;
 }
 
-static void parse_input_stmt(void) {
-    advance_parser(); // consumes "hearken"
+static ParseNode *parse_input_stmt(void) {
+    ParseNode *node = create_node("<input_stmt>");
+    consume_as_leaf(node); // consumes "hearken"
 
     if (current_token.type == TOK_KW_MEMBER) {
         // array member input: hearken member <expression> of <identifier>.
-        advance_parser();
-        parse_expression();
+        ParseNode *mem = create_node("<member_access>");
+        consume_as_leaf(mem);
+        add_child(mem, parse_expression());
 
-        if (!match(TOK_KW_OF, "Keyword 'of' expected in member access.")) return;
-        if (!match(TOK_IDENTIFIER, "Identifier expected after 'of'.")) return;
+        if (!match_node(mem, TOK_KW_OF, "Keyword 'of' expected in member access.")) {
+            add_child(node, mem);
+            return node;
+        }
+        if (!match_node(mem, TOK_IDENTIFIER, "Identifier expected after 'of'.")) {
+            add_child(node, mem);
+            return node;
+        }
+        add_child(node, mem);
     } else {
         // normal variable: hearken <identifier>.
-        if (!match(TOK_IDENTIFIER, "Identifier expected after 'hearken'.")) return;
+        if (!match_node(node, TOK_IDENTIFIER, "Identifier expected after 'hearken'.")) return node;
     }
 
-    match(TOK_PERIOD, "Period (.) expected to terminate statement.");
+    match_node(node, TOK_PERIOD, "Period (.) expected to terminate statement.");
+    return node;
 }
 
-static void parse_output_stmt(void) {
-    advance_parser(); // consumes "speak"
+static ParseNode *parse_output_stmt(void) {
+    ParseNode *node = create_node("<output_stmt>");
+    consume_as_leaf(node); // consumes "speak"
 
     if (current_token.type == TOK_KW_TALE) {
-        advance_parser(); // consumes optional "tale"
+        consume_as_leaf(node); // consumes optional "tale"
     }
 
-    parse_expression();
-    match(TOK_PERIOD, "Period (.) expected to terminate statement.");
+    add_child(node, parse_expression());
+    match_node(node, TOK_PERIOD, "Period (.) expected to terminate statement.");
+    return node;
 }
 
-static void parse_assignment_stmt(void) {
-    advance_parser(); // consumes identifier
+static ParseNode *parse_assignment_stmt(void) {
+    ParseNode *node = create_node("<assignment_stmt>");
+    consume_as_leaf(node); // consumes identifier
 
-    if (!match(TOK_ASSIGN_BECAME, "Keyword 'became' expected after identifier.")) return;
+    if (!match_node(node, TOK_ASSIGN_BECAME, "Keyword 'became' expected after identifier.")) return node;
 
-    parse_expression();
-    match(TOK_PERIOD, "Period (.) expected to terminate statement.");
+    add_child(node, parse_expression());
+    match_node(node, TOK_PERIOD, "Period (.) expected to terminate statement.");
+    return node;
 }
 
-static void parse_conditional_stmt(void) {
-    advance_parser(); // consumes "alas"
-    parse_expression();
+static ParseNode *parse_conditional_stmt(void) {
+    ParseNode *node = create_node("<conditional_stmt>");
+    consume_as_leaf(node); // consumes "alas"
+    add_child(node, parse_expression());
 
-    if (!match(TOK_COMMA, "Comma (,) expected to open conditional or loop block.")) return;
+    if (!match_node(node, TOK_COMMA, "Comma (,) expected to open conditional or loop block.")) return node;
 
     while (current_token.type != TOK_KW_PERCHANCE &&
            current_token.type != TOK_KW_OTHERWISE &&
            current_token.type != TOK_KW_EXEUNT &&
            current_token.type != TOK_EOF) {
-        parse_statement();
+        add_child(node, parse_statement());
     }
 
     while (current_token.type == TOK_KW_PERCHANCE) {
-        advance_parser(); // consumes "perchance"
-        if (!match(TOK_COMMA, "Comma (,) expected after 'perchance'.")) return;
-        parse_expression();
-        if (!match(TOK_COMMA, "Comma (,) expected to open conditional or loop block.")) return;
+        consume_as_leaf(node); // consumes "perchance"
+        if (!match_node(node, TOK_COMMA, "Comma (,) expected after 'perchance'.")) return node;
+        add_child(node, parse_expression());
+        if (!match_node(node, TOK_COMMA, "Comma (,) expected to open conditional or loop block.")) return node;
 
         while (current_token.type != TOK_KW_PERCHANCE &&
                current_token.type != TOK_KW_OTHERWISE &&
                current_token.type != TOK_KW_EXEUNT &&
                current_token.type != TOK_EOF) {
-            parse_statement();
+            add_child(node, parse_statement());
         }
     }
 
     if (current_token.type == TOK_KW_OTHERWISE) {
-        advance_parser(); // consumes "otherwise"
-        if (!match(TOK_COMMA, "Comma (,) expected to open conditional or loop block.")) return;
+        consume_as_leaf(node); // consumes "otherwise"
+        if (!match_node(node, TOK_COMMA, "Comma (,) expected to open conditional or loop block.")) return node;
 
         while (current_token.type != TOK_KW_EXEUNT &&
                current_token.type != TOK_EOF) {
-            parse_statement();
+            add_child(node, parse_statement());
         }
     }
 
-    if (!match(TOK_KW_EXEUNT, "'exeunt.' expected to close block.")) return;
-    match(TOK_PERIOD, "Period (.) expected after 'exeunt'.");
+    if (!match_node(node, TOK_KW_EXEUNT, "'exeunt.' expected to close block.")) return node;
+    match_node(node, TOK_PERIOD, "Period (.) expected after 'exeunt'.");
+    return node;
 }
 
-static void parse_iterative_stmt(void) {
-    if (current_token.type == TOK_KW_WHILST) {advance_parser(); // consumes "whilst"
-    parse_expression();
+static ParseNode *parse_iterative_stmt(void) {
+    ParseNode *node = create_node("<iterative_stmt>");
+    if (current_token.type == TOK_KW_WHILST) {
+        consume_as_leaf(node); // consumes "whilst"
+        add_child(node, parse_expression());
 
-    if (!match(TOK_COMMA, "Comma (,) expected to open conditional or loop block.")) return;
+        if (!match_node(node, TOK_COMMA, "Comma (,) expected to open conditional or loop block.")) return node;
 
-    while (current_token.type != TOK_KW_EXEUNT &&
-           current_token.type != TOK_EOF) {
-        parse_statement();
-    }
-
-    if (!match(TOK_KW_EXEUNT, "'exeunt.' expected to close block.")) return;
-    match(TOK_PERIOD, "Period (.) expected after 'exeunt'.");
-    } else if (current_token.type == TOK_KW_REPEAT) {
-        advance_parser(); // consumes "repeat"
-
-        if (!match(TOK_COMMA, "Comma (,) expected to open conditional or loop block.")) return;
-
-        while (current_token.type != TOK_KW_UNTIL && current_token.type != TOK_EOF) {
-            parse_statement();
+        while (current_token.type != TOK_KW_EXEUNT &&
+               current_token.type != TOK_EOF) {
+            add_child(node, parse_statement());
         }
 
-        if (!match(TOK_KW_UNTIL, "Keyword 'until' expected to terminate repeat loop."))
-        return;
-        parse_expression();
-        match(TOK_PERIOD, "Period (.) expected to terminate statement.");
+        if (!match_node(node, TOK_KW_EXEUNT, "'exeunt.' expected to close block.")) return node;
+        match_node(node, TOK_PERIOD, "Period (.) expected after 'exeunt'.");
+    } else if (current_token.type == TOK_KW_REPEAT) {
+        consume_as_leaf(node); // consumes "repeat"
+
+        if (!match_node(node, TOK_COMMA, "Comma (,) expected to open conditional or loop block.")) return node;
+
+        while (current_token.type != TOK_KW_UNTIL && current_token.type != TOK_EOF) {
+            add_child(node, parse_statement());
+        }
+
+        if (!match_node(node, TOK_KW_UNTIL, "Keyword 'until' expected to terminate repeat loop."))
+        return node;
+        add_child(node, parse_expression());
+        match_node(node, TOK_PERIOD, "Period (.) expected to terminate statement.");
     }
+    return node;
 }
 
 
 //expression grammar rules (lowest to highest precedence)
 
 // Top-level expression
-static void parse_expression(void) {
-    parse_or_expr();
+static ParseNode *parse_expression(void) {
+    ParseNode *node = create_node("<expression>");
+    add_child(node, parse_or_expr());
+    return node;
 }
 
 // Logical OR
-static void parse_or_expr(void) {
-    parse_and_expr();
+static ParseNode *parse_or_expr(void) {
+    ParseNode *node = create_node("<or_expr>");
+    add_child(node, parse_and_expr());
 
     while (current_token.type == TOK_LOG_OR) {
-        advance_parser(); // consumes OR
-        parse_and_expr();
+        consume_as_leaf(node); // consumes OR
+        add_child(node, parse_and_expr());
     }
+    return node;
 }
 
 // Logical AND
-static void parse_and_expr(void) {
-    parse_rel_expr();
+static ParseNode *parse_and_expr(void) {
+    ParseNode *node = create_node("<and_expr>");
+    add_child(node, parse_rel_expr());
 
     while (current_token.type == TOK_LOG_AND) {
-        advance_parser(); // consumes AND
-        parse_rel_expr();
+        consume_as_leaf(node); // consumes AND
+        add_child(node, parse_rel_expr());
     }
+    return node;
 }
 
 // Relational operators
-static void parse_rel_expr(void) {
-    parse_add_expr();
+static ParseNode *parse_rel_expr(void) {
+    ParseNode *node = create_node("<rel_expr>");
+    add_child(node, parse_add_expr());
 
     while (current_token.type == TOK_REL_MATCHES      ||
            current_token.type == TOK_REL_BELIES       ||
@@ -416,80 +544,96 @@ static void parse_rel_expr(void) {
            current_token.type == TOK_REL_LESS_THAN    ||
            current_token.type == TOK_REL_AT_LEAST     ||
            current_token.type == TOK_REL_AT_MOST) {
-        advance_parser(); // consumes relational operator
-        parse_add_expr();
+        consume_as_leaf(node); // consumes relational operator
+        add_child(node, parse_add_expr());
     }
+    return node;
 }
 
 // Addition, subtraction
-static void parse_add_expr(void) {
-    parse_mult_expr();
+static ParseNode *parse_add_expr(void) {
+    ParseNode *node = create_node("<add_expr>");
+    add_child(node, parse_mult_expr());
 
     while (current_token.type == TOK_OP_COMBINED ||
            current_token.type == TOK_OP_WITHOUT) {
-        advance_parser(); // consumes operator
-        parse_mult_expr();
+        consume_as_leaf(node); // consumes operator
+        add_child(node, parse_mult_expr());
     }
+    return node;
 }
 
 // Multiplication, division, modulo
-static void parse_mult_expr(void) {
-    parse_unary_expr();
+static ParseNode *parse_mult_expr(void) {
+    ParseNode *node = create_node("<mult_expr>");
+    add_child(node, parse_unary_expr());
 
     while (current_token.type == TOK_OP_MAGNIFIED ||
            current_token.type == TOK_OP_PARTED    ||
            current_token.type == TOK_OP_REMNANT   ||
            current_token.type == TOK_OP_GROUNDED  ||
            current_token.type == TOK_OP_VAULTED) {
-        advance_parser(); // consumes operator
-        parse_unary_expr();
+        consume_as_leaf(node); // consumes operator
+        add_child(node, parse_unary_expr());
     }
+    return node;
 }
 
 // Unary operators
-static void parse_unary_expr(void) {
+static ParseNode *parse_unary_expr(void) {
+    ParseNode *node = create_node("<unary_expr>");
     if (current_token.type == TOK_LOG_NAY) {
-        advance_parser(); // consumes 'nay'
-        parse_unary_expr();
+        consume_as_leaf(node); // consumes 'nay'
+        add_child(node, parse_unary_expr());
     } else {
-        parse_primary_expr();
+        add_child(node, parse_primary_expr());
     }
+    return node;
 }
 
 // Operands (literals, identifiers, fraction, member access)
-static void parse_primary_expr(void) {
+static ParseNode *parse_primary_expr(void) {
+    ParseNode *node = create_node("<primary_expr>");
     switch (current_token.type) {
         case TOK_IDENTIFIER:
         case TOK_TALE_LIT:
         case TOK_LETTER_LIT:
         case TOK_AYE:
         case TOK_NAUGHT:
-            advance_parser();
+            consume_as_leaf(node);
             break;
 
         case TOK_MEASURE_LIT:
-            advance_parser();
+            consume_as_leaf(node);
 
             if (current_token.type == TOK_KW_POINT) { // for fractions (3 point 14)
-                advance_parser();
-                match(TOK_MEASURE_LIT, "Measure literal expected after 'point'.");
+                consume_as_leaf(node);
+                match_node(node, TOK_MEASURE_LIT, "Measure literal expected after 'point'.");
             }
             break;
 
-        case TOK_KW_MEMBER:
-            advance_parser(); // consumes "member"
-            parse_expression();
+        case TOK_KW_MEMBER: {
+            ParseNode *mem = create_node("<member_access>");
+            consume_as_leaf(mem); // consumes "member"
+            add_child(mem, parse_expression());
 
-            if (!match(TOK_KW_OF, "Keyword 'of' expected in member access.")) return;
-            match(TOK_IDENTIFIER, "Identifier expected after 'of'.");
+            if (!match_node(mem, TOK_KW_OF, "Keyword 'of' expected in member access.")) {
+                add_child(node, mem);
+                return node;
+            }
+            match_node(mem, TOK_IDENTIFIER, "Identifier expected after 'of'.");
+            add_child(node, mem);
             break;
+        }
 
         default:
             printf("Syntax error on line %d near '%s': Valid expression expected.\n",
                    current_token.line,
                    current_token.type == TOK_EOF ? "<EOF>" : current_token.lexeme);
             error_count++;
+            add_child(node, create_node("<error_expr>"));
             panic_recover();
             break;
     }
+    return node;
 }

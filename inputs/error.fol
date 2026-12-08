@@ -1,0 +1,66 @@
+[note: === PART 1: VALID FOLIO STATEMENTS (0 ERRORS) ===]
+let measure Romeo be 20.
+let legion Scores hold 5.
+Romeo became Romeo combined with 10.
+hearken Romeo.
+speak the tale "Valid section passed!".
+
+alas Romeo greater than 10,
+    speak "Inside alas".
+perchance, Romeo matches 10,
+    speak "Inside perchance".
+otherwise,
+    speak "Inside otherwise".
+exeunt.
+
+whilst Romeo less than 35,
+    Romeo became Romeo combined with 1.
+exeunt.
+
+repeat,
+    Romeo became Romeo without 1.
+until Romeo at most 20.
+
+[note: === PART 2: LEXICAL & UNCLOSED COMMENT ERRORS ===]
+jielian.
+$invalid.
+[note: unclosed comment without closing bracket
+.
+
+[note: === PART 3: DECLARATION ERRORS ===]
+let Romeo be 10.
+let measure 42 be 10.
+let measure Romeo 10.
+let legion 5 hold 10.
+let legion Scores be 5.
+
+[note: === PART 4: ASSIGNMENT & EXPRESSION ERRORS ===]
+Romeo 50.
+let truth Defy be nay.
+let fraction Pi be 3 point Romeo.
+
+[note: === PART 5: INPUT & MEMBER ACCESS ERRORS ===]
+hearken 100.
+speak member 1 Scores.
+speak member 1 of 5.
+
+[note: === PART 6: STATEMENT TERMINATION ERROR (MISSING PERIOD) ===]
+let measure MissingDot be 10
+speak "Recovered after missing period".
+
+[note: === PART 7: BLOCK OPENING & BRANCH ERRORS ===]
+whilst Romeo less than 5 speak "No comma".
+repeat speak "No comma".
+alas Romeo matches 10,
+    speak "First".
+perchance Romeo matches 20.
+
+[note: === PART 8: BLOCK CLOSING ERRORS ===]
+alas Romeo matches 10,
+    speak "Missing dot after exeunt".
+exeunt
+let measure ResetAfterExeunt be 1.
+
+[note: Unclosed block at EOF (swap with 'repeat, speak "Hi".' to demo missing 'until')]
+whilst Romeo less than 100,
+    Romeo became Romeo combined with 1.

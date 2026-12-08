@@ -355,16 +355,11 @@ Token get_next_token(Lexer *l) {
                 l->start_pos = l->pos;
 
                 if (l->comment_mode == COMMENT_INLINE) {
-                    if (c == '\0') {
+                    if (c == '\0' || c == '\r' || c == '\n') {
                         l->comment_mode = COMMENT_NONE;
                         return make_token(TOK_ERROR, l);
                     }
                     if (c == ']') {
-                        advance(l);
-                        l->comment_mode = COMMENT_NONE;
-                        return make_token(TOK_COMMENT_CLOSER, l);
-                    }
-                    if (c == '\n') {
                         advance(l);
                         l->comment_mode = COMMENT_NONE;
                         return make_token(TOK_COMMENT_CLOSER, l);
@@ -588,13 +583,13 @@ Token get_next_token(Lexer *l) {
                 else { state = STATE_ERROR; }
                 break;
             
-            case STATE_INLINE_COMMENT:
+            case STATE_INLINE_COMMENT: 
                 c = peek(l);
-                if (c == '\0') {
+                if (c == '\0' || c == '\r' || c == '\n') {
                     l->comment_mode = COMMENT_NONE;
                     return make_token(TOK_ERROR, l);
-                } else if (c == ']' || c == '\n') {
-                    // Line comment ends at ']' or end of line
+                } else if (c == ']') {
+                    // Line comment ends strictly at ']'
                     return make_token(TOK_COMMENT_LINE, l);
                 } else {
                     advance(l);
@@ -685,6 +680,7 @@ Token get_next_token(Lexer *l) {
 
                     return make_token(TOK_COMMENT_BLOCK_CLOSER, l);
                 } else {
+
                     state = STATE_BLOCK_COMMENT;
                 }
                 break;

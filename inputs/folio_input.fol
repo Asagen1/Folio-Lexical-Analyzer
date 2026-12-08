@@ -28,7 +28,6 @@ whilst Romeo less than 100,
 
 let truth Flag be aye.
 let truth Test be naught.
-let truth Defy be nay.
 
 Romeo became Romeo magnified with 2.
 Romeo became Romeo without 10.
@@ -54,9 +53,9 @@ hark indeed the verily speaks with clarity
 
 [note: Error cases below]
 jielian
-1stActor
-Total-Sum
-atleast
-greaterthan
-combinedwith
-$invalid
+1stActor.
+Total-Sum.
+atleast.
+greaterthan.
+combinedwith.
+$invalid.

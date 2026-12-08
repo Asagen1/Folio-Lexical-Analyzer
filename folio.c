@@ -2,7 +2,7 @@
 #include "syntax_analyzer.h"
 
 int main(){
-    const char *input = "folio_input.fol";
+    const char *input = "inputs/check.fol";
 
     lexer(input);
     parser("Symbol Table");

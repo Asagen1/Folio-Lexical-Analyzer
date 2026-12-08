@@ -1,0 +1,77 @@
+[note:Input Statement]
+hearken Jielian.
+
+[note: Output statemetns]
+[note: Output of a string only]
+speak "Hello, Folio!".
+[note: Output of a variable's value]
+speak Romeo.
+[note: Output of a string and a variable]
+speak "Value: " combined with Romeo.
+
+[note: Assignment Statements]
+[note: Assignment of one variable to another variable]
+Romeo became Juliet.
+
+[note: Assignment of a constant value to a variable]
+Romeo became 42.
+[note: Assignment of an expression's value to a variable]
+Romeo became Romeo combined with 10.
+
+
+[note: Condition Statements]
+[note: if]
+alas Romeo matches 42,
+    speak "If only".
+exeunt.
+
+[note: if else]
+alas Romeo greater than 50,
+    speak "Greater".
+otherwise,
+    speak "Not greater".
+exeunt.
+
+[note: if elif elif else]
+alas Romeo less than 10,
+    speak "Low".
+perchance, Romeo less than 30,
+    speak "Medium".
+perchance, Romeo less than 50,
+    speak "High".
+otherwise,
+    speak "Very high".
+exeunt.
+
+[note: Iterative Statements]
+[note: plain iterative statement]
+whilst Romeo less than 50,
+    Romeo became Romeo combined with 1.
+exeunt.
+
+[note: nested iterative statement]
+whilst Romeo less than 55,
+    whilst Juliet less than 5,
+        Juliet became Juliet combined with 1.
+    exeunt.
+    Romeo became Romeo combined with 1.
+exeunt.
+
+[note: post-test iterative statement (repeat-until)]
+repeat,
+    Romeo became Romeo without 1.
+until Romeo at most 40.
+
+[note: Declaration statements]
+[note: declaration of variable / data types]
+let measure Alpha be 0.
+let fraction Pi be 3 point 14.
+let truth Flag be aye.
+let letter Grade be 'A'.
+let tale Greeting be "Hi".
+
+[note: declaration of a list (legion)]
+let legion Scores hold 5.
+
+[note: declaration with assignment (expression)]
+let measure Total be Romeo combined with 10.
