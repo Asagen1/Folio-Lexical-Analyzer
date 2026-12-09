@@ -5,7 +5,7 @@
 int main(void);
 
 int main(void) {
-    const char *input = "inputs/check.fol";
+    const char *input = "inputs/valid.fol";
 
     lexer(input);
     parser("Symbol Table");
