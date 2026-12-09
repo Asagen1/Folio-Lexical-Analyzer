@@ -884,15 +884,38 @@ static void write_symbol_table(const Analysis *analysis) {
         return;
     }
 
-    fputs("Name | Type | Element Type | Declaration Line | Read | Entry\n", report);
+    int name_width = (int)strlen("Name");
+    int type_width = (int)strlen("Type");
     for (const Symbol *symbol = analysis->symbols; symbol; symbol = symbol->next) {
-        if (symbol->placeholder) {
-            fprintf(report, "%s | unknown | - | - | - | unresolved\n", symbol->name);
-            continue;
-        }
+        int name_length = (int)strlen(symbol->name);
+        int type_length = (int)strlen(type_name(symbol->type));
+        if (name_length > name_width) name_width = name_length;
+        if (type_length > type_width) type_width = type_length;
+    }
+
+    const char element_heading[] = "Element Type";
+    const char line_heading[] = "Declaration Line";
+    const char read_heading[] = "Read";
+    // The remaining headings are wider than their cells, including nine-digit source lines.
+    int widths[] = {name_width, type_width, (int)strlen(element_heading),
+                    (int)strlen(line_heading), (int)strlen(read_heading)};
+    const char *row_format = "%-*s | %-*s | %-*s | %-*s | %-*s | %s\n";
+    fprintf(report, row_format, widths[0], "Name", widths[1], "Type", widths[2], element_heading,
+            widths[3], line_heading, widths[4], read_heading, "Entry");
+    for (size_t column = 0; column < sizeof(widths) / sizeof(widths[0]); ++column) {
+        for (int i = 0; i < widths[column]; ++i) fputc('-', report);
+        fputs("-+-", report);
+    }
+    fputs("----------\n", report);
+
+    for (const Symbol *symbol = analysis->symbols; symbol; symbol = symbol->next) {
         const char *element = symbol->type == TYPE_LEGION ? type_name(symbol->element_type) : "-";
-        fprintf(report, "%s | %s | %s | %d | %s | declared\n", symbol->name,
-                type_name(symbol->type), element, symbol->declaration_line, symbol->used ? "yes" : "no");
+        char line[sizeof(line_heading)] = "-";
+        if (!symbol->placeholder) snprintf(line, sizeof(line), "%d", symbol->declaration_line);
+        const char *read = symbol->placeholder ? "-" : (symbol->used ? "yes" : "no");
+        fprintf(report, row_format, widths[0], symbol->name, widths[1], type_name(symbol->type),
+                widths[2], element, widths[3], line, widths[4], read,
+                symbol->placeholder ? "unresolved" : "declared");
     }
 }
 
