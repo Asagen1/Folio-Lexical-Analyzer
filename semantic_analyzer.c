@@ -5,6 +5,8 @@
 #include "lexical_analyzer.h"
 #include "semantic_analyzer.h"
 
+static const char report_file[] = "Semantic Analysis.txt";
+
 // This tree belongs to the file reader, not to the syntax analyzer.
 typedef enum {
     N_PROGRAM, N_STATEMENT, N_DECLARATION, N_INPUT, N_OUTPUT, N_ASSIGNMENT,
@@ -52,6 +54,7 @@ typedef struct Symbol {
 typedef struct {
     int errors;
     int warnings;
+    FILE *report;
     Symbol *symbols;
     Symbol **tail;
     int allocation_failed;
@@ -82,6 +85,8 @@ static Node *read_tree(const char *path);
 
 // Types, diagnostics, and symbol lookup
 static const char *type_name(Type type);
+static void write_message_args(const Analysis *analysis, FILE *console, const char *format, va_list args);
+static void write_message(const Analysis *analysis, FILE *console, const char *format, ...);
 static void report_error(Analysis *analysis, const Token *token, const char *format, ...);
 static Symbol *find_symbol(Analysis *analysis, const char *name);
 static Symbol *add_symbol(Analysis *analysis, const Token *name);
@@ -105,7 +110,10 @@ static void analyze_output(Analysis *analysis, const Node *node);
 static void check_guard(Analysis *analysis, const Node *expression, const Token *keyword);
 static void analyze_control_flow(Analysis *analysis, const Node *node);
 static void analyze_node(Analysis *analysis, const Node *node);
-static void report_unused_and_free_symbols(Analysis *analysis);
+static void report_unused_symbols(Analysis *analysis);
+static void write_symbol_table(const Analysis *analysis);
+static void free_symbols(Symbol *symbol);
+static int close_report(FILE *report);
 
 static void free_node(Node *node) {
     if (!node) {
@@ -442,14 +450,31 @@ static const char *type_name(Type type) {
     return names[type];
 }
 
+static void write_message_args(const Analysis *analysis, FILE *console, const char *format, va_list args) {
+    if (analysis->report) {
+        va_list copy;
+        va_copy(copy, args);
+        vfprintf(analysis->report, format, copy);
+        va_end(copy);
+    }
+    vfprintf(console, format, args);
+}
+
+static void write_message(const Analysis *analysis, FILE *console, const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    write_message_args(analysis, console, format, args);
+    va_end(args);
+}
+
 static void report_error(Analysis *analysis, const Token *token, const char *format, ...) {
     va_list args;
     ++analysis->errors;
-    printf("Semantic error on line %d near '%s': ", token->line, token->lexeme);
+    write_message(analysis, stdout, "Semantic error on line %d near '%s': ", token->line, token->lexeme);
     va_start(args, format);
-    vprintf(format, args);
+    write_message_args(analysis, stdout, format, args);
     va_end(args);
-    putchar('\n');
+    write_message(analysis, stdout, "\n");
 }
 
 static Symbol *find_symbol(Analysis *analysis, const char *name) {
@@ -840,37 +865,111 @@ static void analyze_node(Analysis *analysis, const Node *node) {
     }
 }
 
-static void report_unused_and_free_symbols(Analysis *analysis) {
-    Symbol *symbol = analysis->symbols;
-    while (symbol) {
+static void report_unused_symbols(Analysis *analysis) {
+    for (const Symbol *symbol = analysis->symbols; symbol; symbol = symbol->next) {
         if (!symbol->placeholder && !symbol->used) {
             ++analysis->warnings;
-            printf("Warning on line %d near '%s': Variable '%s' is declared but never used.\n",
-                   symbol->declaration_line, symbol->name, symbol->name);
+            write_message(analysis, stdout,
+                          "Warning on line %d near '%s': Variable '%s' is declared but never used.\n",
+                          symbol->declaration_line, symbol->name, symbol->name);
         }
+    }
+}
+
+static void write_symbol_table(const Analysis *analysis) {
+    FILE *report = analysis->report;
+    fputs("\nSEMANTIC SYMBOL TABLE\n", report);
+    if (!analysis->symbols) {
+        fputs("(no entries)\n", report);
+        return;
+    }
+
+    fputs("Name | Type | Element Type | Declaration Line | Read | Entry\n", report);
+    for (const Symbol *symbol = analysis->symbols; symbol; symbol = symbol->next) {
+        if (symbol->placeholder) {
+            fprintf(report, "%s | unknown | - | - | - | unresolved\n", symbol->name);
+            continue;
+        }
+        const char *element = symbol->type == TYPE_LEGION ? type_name(symbol->element_type) : "-";
+        fprintf(report, "%s | %s | %s | %d | %s | declared\n", symbol->name,
+                type_name(symbol->type), element, symbol->declaration_line, symbol->used ? "yes" : "no");
+    }
+}
+
+static void free_symbols(Symbol *symbol) {
+    while (symbol) {
         Symbol *next = symbol->next;
         free(symbol);
         symbol = next;
     }
 }
 
+static int close_report(FILE *report) {
+    if (!report) return 0;
+
+    int write_failed = ferror(report);
+    int close_failed = fclose(report) != 0;
+    if (write_failed || close_failed) {
+        fprintf(stderr, "Semantic output failure: could not complete '%s'.\n", report_file);
+        // Do not leave a partial report that could be mistaken for a complete run.
+        if (remove(report_file) != 0) {
+            fprintf(stderr, "Semantic output failure: could not remove incomplete '%s'.\n", report_file);
+        }
+        return 0;
+    }
+    return 1;
+}
+
 int semantic_analyze(const char *tree_file) {
     Node *root = read_tree(tree_file);
+    Analysis analysis = {0};
+    analysis.report = fopen(report_file, "w");
+    if (analysis.report) {
+        fprintf(analysis.report, "FOLIO SEMANTIC ANALYSIS\n\nInput: %s\n\nDIAGNOSTICS\n", tree_file);
+    } else {
+        fprintf(stderr, "Semantic output failure: could not open '%s' for writing.\n", report_file);
+    }
+
     if (!root) {
-        fprintf(stderr, "Semantic input failure: incomplete or malformed %s.\n", tree_file);
+        write_message(&analysis, stderr, "Semantic input failure: incomplete or malformed %s.\n", tree_file);
+        if (analysis.report) {
+            fputs("\nRESULT\nSemantic analysis incomplete: parse tree could not be read or validated.\n",
+                  analysis.report);
+        }
+        close_report(analysis.report);
         return -1;
     }
 
-    Analysis analysis = {0};
     analysis.tail = &analysis.symbols;
     analyze_node(&analysis, root);
-    report_unused_and_free_symbols(&analysis);
-    free_node(root);
+    report_unused_symbols(&analysis);
     if (analysis.allocation_failed) {
-        fprintf(stderr, "Semantic analysis failure: unable to allocate symbol table.\n");
+        write_message(&analysis, stderr, "Semantic analysis failure: unable to allocate symbol table.\n");
     }
+
+    if (analysis.report) {
+        if (!analysis.errors && !analysis.warnings && !analysis.allocation_failed) {
+            fputs("(none)\n", analysis.report);
+        }
+        write_symbol_table(&analysis);
+        fputs("\nRESULT\n", analysis.report);
+        if (analysis.allocation_failed) {
+            fputs("Semantic analysis incomplete: symbol table allocation failed; entries may be missing.\n",
+                  analysis.report);
+        }
+    }
+    free_symbols(analysis.symbols);
+    free_node(root);
+
+    const char *summary = "Semantic analysis %s with %d error/s and %d warning/s.\n";
     const char *status = analysis.allocation_failed || analysis.errors ? "failed" : "passed";
-    printf("Semantic analysis %s with %d error/s and %d warning/s.\n",
-           status, analysis.errors, analysis.warnings);
-    return analysis.allocation_failed ? -1 : analysis.errors;
+    if (analysis.report) {
+        fprintf(analysis.report, summary, status, analysis.errors, analysis.warnings);
+    }
+    int report_written = close_report(analysis.report);
+    if (report_written) {
+        printf("File \"%s\" created\n", report_file);
+    }
+    printf(summary, report_written ? status : "failed", analysis.errors, analysis.warnings);
+    return analysis.allocation_failed || !report_written ? -1 : analysis.errors;
 }
