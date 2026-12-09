@@ -1,0 +1,24 @@
+let tale Heading be "Book order".
+let measure Copies be 3.
+let fraction UnitPrice be 4 point 50.
+let fraction Total be Copies magnified UnitPrice.
+let truth BulkOrder be Copies at least 5.
+
+speak Heading.
+speak "Order total:".
+speak Total.
+
+alas BulkOrder,
+    speak "Bulk order".
+perchance, Copies matches 1,
+    speak "Single copy".
+otherwise,
+    speak "Standard order".
+exeunt.
+
+let measure Packed be 0.
+whilst Packed less than Copies,
+    Packed became Packed combined 1.
+exeunt.
+speak "Copies packed:".
+speak Packed.
