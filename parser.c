@@ -8,6 +8,8 @@ static Token current_token;   // current token that is being checked
 static int error_count = 0;
 static int row_index = 0; // tracks the row of symbol table
 static int in_panic = 0;
+static int input_failed = 0;
+static int allocation_failed = 0;
 
 // Node structure for building the concrete Parse Tree
 typedef struct ParseNode {
@@ -15,9 +17,29 @@ typedef struct ParseNode {
     struct ParseNode **children;
     int child_count;
     int child_cap;
+    int terminal;
+    int invalid;
+    Token token;
 } ParseNode;
 
-// Forward declarations
+// Tree building and token handling
+static ParseNode *create_node(const char *label);
+static void add_child(ParseNode *parent, ParseNode *child);
+static ParseNode *terminal_node(Token token);
+static void recovery_marker(ParseNode *parent, const char *label, Token token);
+static int print_parse_tree(FILE *out, const ParseNode *node, const char *prefix,
+                            int is_last, int depth, unsigned long *count);
+static void free_parse_tree(ParseNode *node);
+static void trim(char *str);
+static TokenType string_to_token_type(const char *str);
+static void advance_parser(void);
+static void consume_as_leaf(ParseNode *parent);
+static void panic_recover(void);
+static int match(TokenType expected, const char *err_msg);
+static int match_node(ParseNode *parent, TokenType expected, const char *err_msg);
+static int is_data_type(TokenType t);
+
+// Grammar rules
 static ParseNode *parse_program(void);
 static ParseNode *parse_statement(void);
 
@@ -40,47 +62,73 @@ static ParseNode *parse_primary_expr(void);
 // Creates a new parse tree node with the given rule or terminal label
 static ParseNode *create_node(const char *label) {
     ParseNode *node = (ParseNode *)malloc(sizeof(ParseNode));
-    if (!node) return NULL;
+    if (!node) { allocation_failed = 1; return NULL; }
     strncpy(node->label, label ? label : "", sizeof(node->label) - 1);
     node->label[sizeof(node->label) - 1] = '\0';
     node->children = NULL;
     node->child_count = 0;
     node->child_cap = 0;
+    node->terminal = 0;
+    node->invalid = 0;
+    node->token = current_token;
     return node;
 }
 
 // Attaches a child node to a parent parse tree node
 static void add_child(ParseNode *parent, ParseNode *child) {
-    if (!parent || !child) return;
+    if (!parent || !child) { free_parse_tree(child); return; }
     if (parent->child_count == parent->child_cap) {
         int new_cap = (parent->child_cap == 0) ? 4 : parent->child_cap * 2;
         ParseNode **grown = (ParseNode **)realloc(parent->children, (size_t)new_cap * sizeof(ParseNode *));
-        if (!grown) return;
+        if (!grown) { allocation_failed = 1; free_parse_tree(child); return; }
         parent->children = grown;
         parent->child_cap = new_cap;
     }
     parent->children[parent->child_count++] = child;
+    // A failed nested statement must not poison its valid siblings or guard.
+    if (child->invalid && strcmp(child->label, "<statement>") != 0)
+        parent->invalid = 1;
+}
+
+static ParseNode *terminal_node(Token token) {
+    ParseNode *node = create_node(token.lexeme);
+    if (node) { node->terminal = 1; node->token = token; }
+    return node;
+}
+
+static void recovery_marker(ParseNode *parent, const char *label, Token token) {
+    ParseNode *marker = create_node(label);
+    if (marker) { marker->invalid = 1; marker->token = token; }
+    if (parent) parent->invalid = 1;
+    add_child(parent, marker);
 }
 
 // Prints the parse tree recursively to an output file using ASCII branches
-static void print_parse_tree(FILE *out, const ParseNode *node, const char *prefix, int is_last, int is_root) {
-    if (!node) return;
-    if (is_root) {
-        fprintf(out, "%s\n", node->label);
+static int print_parse_tree(FILE *out, const ParseNode *node, const char *prefix,
+                            int is_last, int depth, unsigned long *count) {
+    if (!node || depth > 128) return 0;
+    if (depth) fprintf(out, "%s%s", prefix, is_last ? "`-- " : "|-- ");
+    if (node->terminal) {
+        fprintf(out, "@T %d %s %d \"", (int)node->token.type,
+                token_type_to_string(node->token.type), node->token.line);
+        for (const unsigned char *p = (const unsigned char *)node->token.lexeme; *p; ++p) {
+            if (*p < 32 || *p > 126 || *p == '"' || *p == '\\')
+                fprintf(out, "\\x%02X", (unsigned)*p);
+            else fputc(*p, out);
+        }
+        fprintf(out, "\"\n");
     } else {
-        fprintf(out, "%s%s%s\n", prefix, is_last ? "`-- " : "|-- ", node->label);
+        fprintf(out, "@N %s %d %d %d\n", node->label, node->token.line,
+                node->invalid, node->child_count);
     }
-
-    char next_prefix[1024];
-    if (is_root) {
-        next_prefix[0] = '\0';
-    } else {
-        snprintf(next_prefix, sizeof(next_prefix), "%s%s", prefix, is_last ? "    " : "|   ");
-    }
-
-    for (int i = 0; i < node->child_count; i++) {
-        print_parse_tree(out, node->children[i], next_prefix, i == node->child_count - 1, 0);
-    }
+    ++*count;
+    char next_prefix[520];
+    snprintf(next_prefix, sizeof(next_prefix), "%s%s", prefix,
+             depth ? (is_last ? "    " : "|   ") : "");
+    for (int i = 0; i < node->child_count; i++)
+        if (!print_parse_tree(out, node->children[i], next_prefix,
+                              i == node->child_count - 1, depth + 1, count)) return 0;
+    return !ferror(out);
 }
 
 // Recursively frees all nodes in the parse tree
@@ -131,57 +179,63 @@ static void advance_parser(void) {
     while (st_file != NULL && fgets(line,sizeof(line), st_file) != NULL) {
         //finds the '|' separating the token type and lexeme
         char *bar1 = strchr(line, '|');
-        if (!bar1) continue;
+        if (!bar1 || row_index >= symbol_table_count ||
+            symbol_table[row_index].type == TOK_EOF) {
+            input_failed = 1;
+            break;
+        }
 
-        //looks up this row's line number in .fol 
-        int tok_line = (row_index < symbol_table_count) ? symbol_table[row_index].line : 1;
+        // The in-memory token table holds the original source line.
+        int tok_line = symbol_table[row_index].line;
         row_index++;
 
-    //extract token type
-    char type_str[64];
-    size_t len = (size_t)(bar1 - line); //counts the length of the token type before '|'
-    if (len >= sizeof(type_str)) len = sizeof(type_str) - 1;
-    strncpy(type_str, line, len);
-    type_str[len] = '\0'; 
-    trim(type_str);
+        char type_str[64];
+        size_t len = (size_t)(bar1 - line);
+        if (len >= sizeof(type_str)) len = sizeof(type_str) - 1;
+        strncpy(type_str, line, len);
+        type_str[len] = '\0';
+        trim(type_str);
 
-    //extract lexeme
-    char lex_str[256];
-    strncpy(lex_str, bar1 + 1, sizeof(lex_str) - 1);
-    lex_str[sizeof(lex_str) - 1] = '\0';
-    trim(lex_str);
-
-    //convert strings to their token types
-    TokenType type = string_to_token_type(type_str);
-
-    //skip noise words and comment tokens
-
-    if (type == TOK_NOISE                ||
-            type == TOK_COMMENT_OPENER       ||
-            type == TOK_COMMENT_LINE         ||
-            type == TOK_COMMENT_CLOSER       ||
+        // Remove file padding before copying to avoid truncating the lexeme.
+        char *lexeme = bar1 + 1;
+        trim(lexeme);
+        if (strlen(lexeme) >= sizeof(current_token.lexeme)) {
+            input_failed = 1;
+            break;
+        }
+        TokenType type = string_to_token_type(type_str);
+        if (strcmp(type_str, token_type_to_string(type)) != 0 ||
+            type != symbol_table[row_index - 1].type) {
+            input_failed = 1;
+            break;
+        }
+        if (type == TOK_NOISE ||
+            type == TOK_COMMENT_OPENER ||
+            type == TOK_COMMENT_LINE ||
+            type == TOK_COMMENT_CLOSER ||
             type == TOK_COMMENT_BLOCK_OPENER ||
-            type == TOK_COMMENT_BLOCK        ||
+            type == TOK_COMMENT_BLOCK ||
             type == TOK_COMMENT_BLOCK_CLOSER) {
             continue;
         }
-
-    //store the token type in current_token
-    current_token.type = type;
-    strcpy(current_token.lexeme, lex_str);
-    current_token.line = tok_line;
-    return;
+        current_token.type = type;
+        strcpy(current_token.lexeme, lexeme);
+        current_token.line = tok_line;
+        return;
     }
 
     // fgets() returned NULL -> reached the end of the Symbol Table file
     current_token.type = TOK_EOF;
     current_token.lexeme[0] = '\0';
-    current_token.line = (row_index < symbol_table_count) ? symbol_table[row_index].line : 1;
+    if (ferror(st_file) || row_index >= symbol_table_count ||
+        symbol_table[row_index].type != TOK_EOF) input_failed = 1;
+    if (!input_failed) current_token.line = symbol_table[row_index].line;
 }
 
 // Records current_token.lexeme as a terminal leaf and advances to the next token
 static void consume_as_leaf(ParseNode *parent) {
-    add_child(parent, create_node(current_token.lexeme));
+    Token saved = current_token;
+    add_child(parent, terminal_node(saved));
     advance_parser();
 }
 
@@ -222,14 +276,13 @@ static int match(TokenType expected, const char *err_msg) {
 
 // Matches expected token and attaches its lexeme as a leaf node on success
 static int match_node(ParseNode *parent, TokenType expected, const char *err_msg) {
-    char lex[256];
-    strncpy(lex, current_token.lexeme, sizeof(lex) - 1);
-    lex[sizeof(lex) - 1] = '\0';
+    Token saved = current_token;
 
     if (match(expected, err_msg)) {
-        add_child(parent, create_node(lex));
+        add_child(parent, terminal_node(saved));
         return 1;
     }
+    recovery_marker(parent, "<syntax_error>", saved);
     return 0;
 }
 
@@ -241,33 +294,52 @@ static int is_data_type(TokenType t) { //for declaration statement
 
 
 // Entry point called from folio.c
-void parser(const char *symbol_table_file) {
+int parser(const char *symbol_table_file) {
+    input_failed = allocation_failed = in_panic = 0;
     st_file = fopen(symbol_table_file, "r");
 
     if (st_file == NULL) { //checks if file exists
         perror(symbol_table_file);
-        return;
+        return -1;
     }
 
     //skips the two header lines
     char header[1024];
-    fgets(header, sizeof(header), st_file);
-    fgets(header, sizeof(header), st_file);
+    if (!fgets(header, sizeof(header), st_file) || !fgets(header, sizeof(header), st_file)) {
+        fclose(st_file);
+        fprintf(stderr, "Parser input failure: missing Symbol Table headers.\n");
+        return -1;
+    }
 
     error_count = 0;  
     row_index = 0;
 
     advance_parser(); //checks first token from file
     ParseNode *root = parse_program(); //validates all statements until TOK_EOF
-    fclose(st_file);
+    if (fclose(st_file) != 0) input_failed = 1;
+    st_file = NULL;
+    if (input_failed || allocation_failed) {
+        fprintf(stderr, "Parser input/allocation failure; no current parse tree written.\n");
+        free_parse_tree(root);
+        return -1;
+    }
 
+    int tree_written = 0;
     FILE *pt_file = fopen("Parse Tree.txt", "w");
     if (pt_file == NULL) {
         perror("Parse Tree.txt");
     } else {
-        print_parse_tree(pt_file, root, "", 1, 1);
-        fclose(pt_file);
-        printf("File \"Parse Tree.txt\" created\n");
+        unsigned long count = 0;
+        fprintf(pt_file, "FOLIO_TREE 1\n");
+        tree_written = print_parse_tree(pt_file, root, "", 1, 0, &count);
+        fprintf(pt_file, "END %lu\n", count);
+        if (ferror(pt_file)) tree_written = 0;
+        if (fclose(pt_file) != 0) tree_written = 0;
+        if (tree_written) {
+            printf("File \"Parse Tree.txt\" created\n");
+        } else {
+            fprintf(stderr, "Parser output failure: incomplete Parse Tree.txt.\n");
+        }
     }
     free_parse_tree(root);
 
@@ -276,6 +348,7 @@ void parser(const char *symbol_table_file) {
     } else {
         printf("\nSyntax analysis finished with %d error/s.\n", error_count);
     }
+    return tree_written ? error_count : -1;
 }
 
 // <program> ::= { <statement> } EOF
@@ -284,7 +357,7 @@ static ParseNode *parse_program(void) {
     while (current_token.type != TOK_EOF) {
         add_child(node, parse_statement());
     }
-    add_child(node, create_node("EOF"));
+    add_child(node, terminal_node(current_token));
     return node;
 }
 
@@ -319,7 +392,7 @@ static ParseNode *parse_statement(void) {
                    current_token.line,
                    current_token.type == TOK_EOF ? "<EOF>" : current_token.lexeme);
             error_count++;
-            add_child(node, create_node("<syntax_error>"));
+            recovery_marker(node, "<syntax_error>", current_token);
             {
                 panic_recover();
                 // contiunues if stopped by a delimiter
@@ -631,7 +704,7 @@ static ParseNode *parse_primary_expr(void) {
                    current_token.line,
                    current_token.type == TOK_EOF ? "<EOF>" : current_token.lexeme);
             error_count++;
-            add_child(node, create_node("<error_expr>"));
+            recovery_marker(node, "<error_expr>", current_token);
             panic_recover();
             break;
     }

@@ -2,6 +2,17 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include "lexical_analyzer.h"
+
+static char *read_file(const char *file);
+static char peek(Lexer *l);
+static char advance(Lexer *l);
+static int is_space(char c);
+static int is_delimiter(char c);
+static char to_lower(char c);
+static Token make_token(TokenType type, Lexer *l);
+static int has_extension(const char *f);
+static int create_file(const char *source);
+
 Token symbol_table[MAX_TOKENS];
 int symbol_table_count;
 
@@ -126,16 +137,6 @@ typedef enum {
     STATE_WITHO, STATE_WITHOU, STATE_WITHOUT
 } State;
 
-static char *read_file(const char *file);
-static char peek(Lexer *l);
-static char advance(Lexer *l);
-static int is_space(char c);
-static int is_delimiter(char c);
-static char to_lower(char c);
-static Token make_token(TokenType type, Lexer *l);
-static int has_extension(const char *f);
-static int create_file(const char *source);
-
 static char *read_file(const char *file){ 
     FILE *fptr = fopen(file, "r");
     if (!fptr){
@@ -162,7 +163,17 @@ static char *read_file(const char *file){
     }
     input[len] = '\0';
 
-    fclose(fptr);
+    if (ferror(fptr)) {
+        perror(file);
+        free(input);
+        fclose(fptr);
+        return NULL;
+    }
+    if (fclose(fptr) != 0) {
+        perror(file);
+        free(input);
+        return NULL;
+    }
     return input;
 }
 
@@ -185,8 +196,16 @@ static int create_file(const char *source){
     
     do {
         tok = get_next_token(&lex);
-        if (symbol_table_count < MAX_TOKENS) {
-            symbol_table[symbol_table_count++] = tok; // saves each token to the array
+        if (symbol_table_count >= MAX_TOKENS) {
+            fprintf(stderr, "Lexer input failure: token limit (%d) exceeded; source locations would be lost.\n", MAX_TOKENS);
+            fclose(fp);
+            return 0;
+        }
+        symbol_table[symbol_table_count++] = tok;
+        if (lex.pos - lex.start_pos > sizeof(tok.lexeme) - 1 && tok.type != TOK_EOF) {
+            fprintf(stderr, "Lexer input failure on line %d: token exceeds 255 characters.\n", tok.line);
+            fclose(fp);
+            return 0;
         }
         if (tok.type != TOK_EOF) {
             // show line breaks inside a lexeme (block comments) as spaces
@@ -203,9 +222,13 @@ static int create_file(const char *source){
         }
     } while (tok.type != TOK_EOF);
 
-    printf("File \"Symbol Table.txt\" created\n\n");
-
-    fclose(fp);
+    int failed = ferror(fp);
+    if (fclose(fp) != 0) failed = 1;
+    if (failed) {
+        fprintf(stderr, "Lexer output failure: could not write and close Symbol Table.\n");
+        return 0;
+    }
+    printf("File \"Symbol Table\" created\n\n");
     return 1;
 }
 
@@ -1789,17 +1812,19 @@ Token get_next_token(Lexer *l) {
     }
 }
 
-void lexer(const char *string){
+int lexer(const char *string){
+    symbol_table_count = 0;
     if (!has_extension(string)) {
         printf("Error: File must have a .fol extension\n");
-        return;
+        return 0;
     }
 
     char *input = read_file(string);
     if(input == NULL){
-        return;
+        return 0;
     }
 
-    create_file(input);
+    int ok = create_file(input);
     free(input);
+    return ok;
 }

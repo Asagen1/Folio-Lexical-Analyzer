@@ -116,7 +116,8 @@ typedef struct {
 void lexer_init(Lexer *l, const char *source);
 Token get_next_token(Lexer *l);
 const char *token_type_to_string(TokenType type);
-void lexer(const char *filename);
+// Returns nonzero only when the current token file was written and closed.
+int lexer(const char *filename);
 
 #define MAX_TOKENS 2048
 extern Token symbol_table[MAX_TOKENS];
