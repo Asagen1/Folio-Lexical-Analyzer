@@ -1,24 +1,89 @@
-let tale Heading be "Book order".
-let measure Copies be 3.
-let fraction UnitPrice be 4 point 50.
-let fraction Total be Copies magnified UnitPrice.
-let truth BulkOrder be Copies at least 5.
+[gloss: Book order examples
+Declarations, input, output, assignments, expressions, and control flow.
+end gloss]
 
-speak Heading.
+[note: All declaration types]
+let the measure Copies be 3.
+let fraction UnitPrice be 4 point 50.
+let truth Paid be naught.
+let letter Shelf be 'B'.
+let tale Heading be "Book order".
+let legion BookCodes hold 5.
+
+[note: Read into a variable and into a legion member]
+hearken Copies.
+hearken member 1 of BookCodes.
+
+[note: Assign a literal, a variable, and an expression]
+let measure Packed be 0.
+let measure Remaining be 0.
+Paid became aye.
+Remaining verily became Copies.
+let fraction Total be 0.
+Total became Copies magnified with UnitPrice.
+
+[note: Output a string, a variable, a member, and an expression]
+speak the tale "Order summary".
+speak "Heading: " combined with Heading.
+speak Shelf.
+speak member 1 of BookCodes.
 speak "Order total:".
 speak Total.
 
-alas BulkOrder,
-    speak "Bulk order".
-perchance, Copies matches 1,
-    speak "Single copy".
-otherwise,
-    speak "Standard order".
+[note: Arithmetic examples for splitting the order into two boxes]
+speak Total parted with 2.
+speak Copies grounded 2.
+speak Copies vaulted 2.
+speak Copies remnant 2.
+
+[note: If only]
+alas Paid and nay naught,
+    speak "Payment received".
 exeunt.
 
-let measure Packed be 0.
-whilst Packed less than Copies,
-    Packed became Packed combined 1.
+[note: If and else]
+alas Shelf belies 'B',
+    speak "Use the alternate shelf".
+otherwise,
+    speak "Use shelf B".
 exeunt.
-speak "Copies packed:".
+
+[note: If and else-if without else]
+alas Copies matches 0,
+    speak "No copies to pack".
+perchance, Copies matches 1,
+    speak "One copy to pack".
+exeunt.
+
+[note: If with multiple else-if branches and an else]
+alas Copies at least 10 or Total greater than 50,
+    speak "Large order".
+perchance, Copies at least 5,
+    speak "Medium order".
+perchance, Copies greater than 1,
+    speak "Small order".
+otherwise,
+    speak "At most one copy".
+exeunt.
+
+[note: Nested pre-test loops pack up to two copies per box]
+let measure InBox be 0.
+whilst Packed less than Copies,
+    InBox became 0.
+    whilst InBox less than 2 and Packed less than Copies,
+        InBox became InBox combined 1.
+        Packed became Packed combined 1.
+    exeunt.
+    alas Packed matches Copies,
+        speak "Last copy packed".
+    exeunt.
+exeunt.
 speak Packed.
+
+[note: Post-test loop]
+repeat,
+    alas Remaining greater than 0,
+        Remaining became Remaining without 1.
+    exeunt.
+until Remaining at most 0.
+speak Remaining.
