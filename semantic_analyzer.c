@@ -899,14 +899,9 @@ static void write_symbol_table(const Analysis *analysis) {
     // The remaining headings are wider than their cells, including nine-digit source lines.
     int widths[] = {name_width, type_width, (int)strlen(element_heading),
                     (int)strlen(line_heading), (int)strlen(read_heading)};
-    const char *row_format = "%-*s | %-*s | %-*s | %-*s | %-*s | %s\n";
+    const char *row_format = "%-*s   %-*s   %-*s   %-*s   %-*s   %s\n";
     fprintf(report, row_format, widths[0], "Name", widths[1], "Type", widths[2], element_heading,
             widths[3], line_heading, widths[4], read_heading, "Entry");
-    for (size_t column = 0; column < sizeof(widths) / sizeof(widths[0]); ++column) {
-        for (int i = 0; i < widths[column]; ++i) fputc('-', report);
-        fputs("-+-", report);
-    }
-    fputs("----------\n", report);
 
     for (const Symbol *symbol = analysis->symbols; symbol; symbol = symbol->next) {
         const char *element = symbol->type == TYPE_LEGION ? type_name(symbol->element_type) : "-";
