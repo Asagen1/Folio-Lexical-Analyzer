@@ -36,12 +36,13 @@ typedef struct {
 
 typedef enum {
     TYPE_UNKNOWN, TYPE_MEASURE, TYPE_FRACTION, TYPE_TRUTH, TYPE_TALE,
-    TYPE_LETTER, TYPE_LEGION, TYPE_PENDING
+    TYPE_LETTER, TYPE_LEGION
 } Type;
 
 typedef struct Symbol {
     char name[256];
     Type type;
+    Type element_type; // Only set for a legion.
     int declaration_line;
     int used;
     int placeholder;
@@ -51,7 +52,6 @@ typedef struct Symbol {
 typedef struct {
     int errors;
     int warnings;
-    int pending_member_types;
     Symbol *symbols;
     Symbol **tail;
     int allocation_failed;
@@ -74,7 +74,7 @@ static int read_children(Reader *reader, Node *node, const char *prefix, int dep
 static Node *read_node(Reader *reader, const char *prefix, int depth, int last);
 static int kind_at(const Node *node, size_t i, NodeKind kind);
 static int token_at(const Node *node, size_t i, TokenType type);
-static Type declared_type(TokenType type);
+static Type primitive_type(TokenType type);
 static int valid_operator(NodeKind kind, TokenType type);
 static int valid_shape(const Node *node);
 static int read_tree_footer(Reader *reader);
@@ -85,8 +85,7 @@ static const char *type_name(Type type);
 static void report_error(Analysis *analysis, const Token *token, const char *format, ...);
 static Symbol *find_symbol(Analysis *analysis, const char *name);
 static Symbol *add_symbol(Analysis *analysis, const Token *name);
-static Type resolve_identifier(Analysis *analysis, const Token *name, int is_read);
-static int is_unresolved(Type type);
+static const Symbol *resolve_identifier(Analysis *analysis, const Token *name, int is_read);
 static int is_numeric(Type type);
 static Type resolve_primitive(Analysis *analysis, const Token *name, int is_read);
 static const Token *first_token(const Node *node);
@@ -278,14 +277,13 @@ static int token_at(const Node *node, size_t i, TokenType type) {
     return kind_at(node, i, N_TERMINAL) && node->children[i]->token.type == type;
 }
 
-static Type declared_type(TokenType type) {
+static Type primitive_type(TokenType type) {
     switch (type) {
         case TOK_KW_MEASURE: return TYPE_MEASURE;
         case TOK_KW_FRACTION: return TYPE_FRACTION;
         case TOK_KW_TRUTH: return TYPE_TRUTH;
         case TOK_KW_TALE: return TYPE_TALE;
         case TOK_KW_LETTER: return TYPE_LETTER;
-        case TOK_KW_LEGION: return TYPE_LEGION;
         default: return TYPE_UNKNOWN;
     }
 }
@@ -327,12 +325,16 @@ static int valid_shape(const Node *node) {
         case N_STATEMENT:
             return node->count == 1 && node->children[0]->kind >= N_DECLARATION &&
                    node->children[0]->kind <= N_ITERATIVE;
-        case N_DECLARATION:
-            return node->count == 6 && token_at(node, 0, TOK_KW_LET) &&
-                kind_at(node, 1, N_TERMINAL) && declared_type(node->children[1]->token.type) != TYPE_UNKNOWN &&
-                token_at(node, 2, TOK_IDENTIFIER) &&
-                token_at(node, 3, token_at(node, 1, TOK_KW_LEGION) ? TOK_KW_HOLD : TOK_ASSIGN_BE) &&
-                kind_at(node, 4, N_EXPRESSION) && token_at(node, 5, TOK_PERIOD);
+        case N_DECLARATION: {
+            int is_legion = token_at(node, 1, TOK_KW_LEGION);
+            size_t type_index = is_legion ? 2 : 1;
+            if (node->count != type_index + 5 || !token_at(node, 0, TOK_KW_LET) ||
+                !kind_at(node, type_index, N_TERMINAL)) return 0;
+            return primitive_type(node->children[type_index]->token.type) != TYPE_UNKNOWN &&
+                token_at(node, type_index + 1, TOK_IDENTIFIER) &&
+                token_at(node, type_index + 2, is_legion ? TOK_KW_HOLD : TOK_ASSIGN_BE) &&
+                kind_at(node, type_index + 3, N_EXPRESSION) && token_at(node, type_index + 4, TOK_PERIOD);
+        }
         case N_INPUT:
             return node->count == 3 && token_at(node, 0, TOK_KW_HEARKEN) &&
                 (token_at(node, 1, TOK_IDENTIFIER) || kind_at(node, 1, N_MEMBER)) && token_at(node, 2, TOK_PERIOD);
@@ -436,7 +438,7 @@ static Node *read_tree(const char *path) {
 }
 
 static const char *type_name(Type type) {
-    static const char *const names[] = {"unknown", "measure", "fraction", "truth", "tale", "letter", "legion", "pending"};
+    static const char *const names[] = {"unknown", "measure", "fraction", "truth", "tale", "letter", "legion"};
     return names[type];
 }
 
@@ -471,7 +473,7 @@ static Symbol *add_symbol(Analysis *analysis, const Token *name) {
     return symbol;
 }
 
-static Type resolve_identifier(Analysis *analysis, const Token *name, int is_read) {
+static const Symbol *resolve_identifier(Analysis *analysis, const Token *name, int is_read) {
     Symbol *symbol = find_symbol(analysis, name->lexeme);
     if (!symbol) {
         report_error(analysis, name, "Variable '%s' is not declared.", name->lexeme);
@@ -479,16 +481,13 @@ static Type resolve_identifier(Analysis *analysis, const Token *name, int is_rea
         if (symbol) {
             symbol->placeholder = 1;
         }
-        return TYPE_UNKNOWN;
+        return NULL;
     }
-    if (is_read && !symbol->placeholder) {
+    if (symbol->placeholder) return NULL;
+    if (is_read) {
         symbol->used = 1;
     }
-    return symbol->type;
-}
-
-static int is_unresolved(Type type) {
-    return type == TYPE_UNKNOWN || type == TYPE_PENDING;
+    return symbol;
 }
 
 static int is_numeric(Type type) {
@@ -496,14 +495,15 @@ static int is_numeric(Type type) {
 }
 
 static Type resolve_primitive(Analysis *analysis, const Token *name, int is_read) {
-    Type type = resolve_identifier(analysis, name, is_read);
-    if (type == TYPE_LEGION) {
+    const Symbol *symbol = resolve_identifier(analysis, name, is_read);
+    if (!symbol) return TYPE_UNKNOWN;
+    if (symbol->type == TYPE_LEGION) {
         report_error(analysis, name,
                      "Variable '%s' is a 'legion' and must be accessed with 'member'.",
                      name->lexeme);
         return TYPE_UNKNOWN;
     }
-    return type;
+    return symbol->type;
 }
 
 static const Token *first_token(const Node *node) {
@@ -518,22 +518,21 @@ static const Token *first_token(const Node *node) {
 static Value check_member_access(Analysis *analysis, const Node *node, int is_read) {
     const Node *index_expression = node->children[1];
     const Token *collection_name = &node->children[3]->token;
-    Type collection = resolve_identifier(analysis, collection_name, is_read);
-    if (!is_unresolved(collection) && collection != TYPE_LEGION) {
+    const Symbol *collection = resolve_identifier(analysis, collection_name, is_read);
+    if (collection && collection->type != TYPE_LEGION) {
         report_error(analysis, collection_name,
                      "Variable '%s' is not a 'legion' and cannot be accessed with 'member'.",
                      collection_name->lexeme);
     }
 
     Value index = infer_expression(analysis, index_expression);
-    if (!is_unresolved(index.type) && index.type != TYPE_MEASURE) {
+    if (index.type != TYPE_UNKNOWN && index.type != TYPE_MEASURE) {
         report_error(analysis, index.first, "Invalid index type, 'member' index must be a 'measure'.");
     }
 
     Value value = {TYPE_UNKNOWN, first_token(node), 0};
-    if (collection == TYPE_LEGION && index.type == TYPE_MEASURE) {
-        value.type = TYPE_PENDING;
-        ++analysis->pending_member_types;
+    if (collection && collection->type == TYPE_LEGION && index.type == TYPE_MEASURE) {
+        value.type = collection->element_type;
     }
     return value;
 }
@@ -549,10 +548,6 @@ static Type infer_binary_type(Analysis *analysis, const Token *op, Value left, V
     if (left.type == TYPE_UNKNOWN || right.type == TYPE_UNKNOWN) {
         return TYPE_UNKNOWN;
     }
-    if (left.type == TYPE_PENDING || right.type == TYPE_PENDING) {
-        return TYPE_PENDING;
-    }
-
     int numeric_pair = is_numeric(left.type) && is_numeric(right.type);
     switch (kind) {
         case TOK_OP_COMBINED:
@@ -692,7 +687,7 @@ static Value infer_expression(Analysis *analysis, const Node *node) {
         const Node *operand_node = node->children[1];
         Value operand = infer_expression(analysis, operand_node);
         Value value = {operand.type, op, 0};
-        if (!is_unresolved(operand.type) && operand.type != TYPE_TRUTH) {
+        if (operand.type != TYPE_UNKNOWN && operand.type != TYPE_TRUTH) {
             report_error(analysis, op, "Invalid operand type, operator 'nay' requires 'truth'.");
             value.type = TYPE_UNKNOWN;
         }
@@ -711,7 +706,7 @@ static Value infer_expression(Analysis *analysis, const Node *node) {
 }
 
 static int can_store_value(Type target, Type value) {
-    return is_unresolved(target) || is_unresolved(value) || target == value ||
+    return target == TYPE_UNKNOWN || value == TYPE_UNKNOWN || target == value ||
            (target == TYPE_FRACTION && value == TYPE_MEASURE);
 }
 
@@ -728,20 +723,21 @@ static void analyze_retained_statements(Analysis *analysis, const Node *node) {
 }
 
 static void analyze_declaration(Analysis *analysis, const Node *node) {
-    const Token *type_keyword = &node->children[1]->token;
-    const Token *name = &node->children[2]->token;
-    const Node *initializer = node->children[4];
-    Type type = declared_type(type_keyword->type);
+    int is_legion = token_at(node, 1, TOK_KW_LEGION);
+    size_t type_index = is_legion ? 2 : 1;
+    Type value_type = primitive_type(node->children[type_index]->token.type);
+    const Token *name = &node->children[type_index + 1]->token;
+    const Node *initializer = node->children[type_index + 3];
 
     // Analyze the initializer before inserting the name so it cannot refer to itself.
     Value value = infer_expression(analysis, initializer);
-    if (type == TYPE_LEGION) {
-        if (!is_unresolved(value.type) && value.type != TYPE_MEASURE) {
+    if (is_legion) {
+        if (value.type != TYPE_UNKNOWN && value.type != TYPE_MEASURE) {
             report_error(analysis, value.first, "Data type mismatch, 'legion' size must be a 'measure'.");
         }
-    } else if (!can_store_value(type, value.type)) {
+    } else if (!can_store_value(value_type, value.type)) {
         report_error(analysis, value.first, "Data type mismatch, cannot initialize '%s' with '%s'.",
-                     type_name(type), type_name(value.type));
+                     type_name(value_type), type_name(value.type));
     }
 
     Symbol *symbol = find_symbol(analysis, name->lexeme);
@@ -755,7 +751,8 @@ static void analyze_declaration(Analysis *analysis, const Node *node) {
     }
     if (symbol) {
         // Keep the declared type for later lookups even if the initializer failed.
-        symbol->type = type;
+        symbol->type = is_legion ? TYPE_LEGION : value_type;
+        symbol->element_type = is_legion ? value_type : TYPE_UNKNOWN;
         symbol->declaration_line = name->line;
         symbol->placeholder = 0;
         symbol->used = 0;
@@ -789,7 +786,7 @@ static void analyze_output(Analysis *analysis, const Node *node) {
 
 static void check_guard(Analysis *analysis, const Node *expression, const Token *keyword) {
     Value guard = infer_expression(analysis, expression);
-    if (!is_unresolved(guard.type) && guard.type != TYPE_TRUTH) {
+    if (guard.type != TYPE_UNKNOWN && guard.type != TYPE_TRUTH) {
         report_error(analysis, guard.first, "Data type mismatch, condition of '%s' must be a 'truth'.",
                      keyword->lexeme);
     }
@@ -871,10 +868,6 @@ int semantic_analyze(const char *tree_file) {
     free_node(root);
     if (analysis.allocation_failed) {
         fprintf(stderr, "Semantic analysis failure: unable to allocate symbol table.\n");
-    }
-    if (analysis.pending_member_types) {
-        printf("Semantic limitation: %d member element type check(s) pending; legion element types are unspecified.\n",
-               analysis.pending_member_types);
     }
     const char *status = analysis.allocation_failed || analysis.errors ? "failed" : "passed";
     printf("Semantic analysis %s with %d error/s and %d warning/s.\n",

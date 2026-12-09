@@ -411,35 +411,31 @@ static ParseNode *parse_statement(void) {
 
 //statement grammar rules
 
+// let <type> <name> be <expression>.
+// let legion <element_type> <name> hold <expression>.
 static ParseNode *parse_declaration_stmt(void) {
     ParseNode *node = create_node("<declaration_stmt>");
     consume_as_leaf(node); // consumes "let"
-
-    if (current_token.type == TOK_KW_LEGION){
-        consume_as_leaf(node); //consumes "legion"
-
-        if (!match_node(node, TOK_IDENTIFIER, "Identifier expected after 'legion'."))
-        return node;
-
-        if (!match_node(node, TOK_KW_HOLD, "Keyword 'hold' expected after 'legion <identifier>'."))
-        return node;
-
-        add_child(node, parse_expression());
-        match_node(node, TOK_PERIOD, "Period (.) expected to terminate statement.");
-        return node;
+    int is_legion = current_token.type == TOK_KW_LEGION;
+    if (is_legion) {
+        consume_as_leaf(node);
     }
 
     if (is_data_type(current_token.type)) {
         consume_as_leaf(node);
     } else {
-        match_node(node, TOK_KW_MEASURE, "Data type (measure, fraction, truth, tale, letter) expected after 'let'.");
+        match_node(node, TOK_KW_MEASURE, is_legion
+            ? "Element type (measure, fraction, truth, tale, letter) expected after 'legion'."
+            : "Data type (measure, fraction, truth, tale, letter) expected after 'let'.");
         return node;
     }
 
     if (!match_node(node, TOK_IDENTIFIER, "Identifier expected after data type.")) return node;
-    if (!match_node(node, TOK_ASSIGN_BE, "Keyword 'be' expected after identifier.")) return node;
+    if (!match_node(node, is_legion ? TOK_KW_HOLD : TOK_ASSIGN_BE, is_legion
+        ? "Keyword 'hold' expected after legion identifier."
+        : "Keyword 'be' expected after identifier.")) return node;
 
-    add_child(node, parse_expression()); // reads the value expression
+    add_child(node, parse_expression()); // reads the initializer or legion size
 
     match_node(node, TOK_PERIOD, "Period (.) expected to terminate statement.");
     return node;

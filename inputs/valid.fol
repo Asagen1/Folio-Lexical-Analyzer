@@ -8,7 +8,7 @@ let fraction UnitPrice be 4 point 50.
 let truth Paid be naught.
 let letter Shelf be 'B'.
 let tale Heading be "Book order".
-let legion BookCodes hold 5.
+let legion measure BookCodes hold 5.
 
 [note: Read into a variable and into a legion member]
 hearken Copies.
@@ -27,6 +27,7 @@ speak the tale "Order summary".
 speak "Heading: " combined with Heading.
 speak Shelf.
 speak member 1 of BookCodes.
+speak member 1 of BookCodes combined with 1.
 speak "Order total:".
 speak Total.
 

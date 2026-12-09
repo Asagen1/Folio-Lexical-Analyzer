@@ -41,7 +41,7 @@ perchance, Romeo at most 200 and Flag matches aye or Test,
     speak "Complex logic".
     exeunt.
 
-let legion Numbers hold 5.
+let legion measure Numbers hold 5.
 let tale Message be "Hello world".
 let letter Initial be 'R'.
 let fraction Pi be 3 point 14.

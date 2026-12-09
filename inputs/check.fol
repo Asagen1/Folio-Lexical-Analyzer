@@ -71,7 +71,7 @@ let letter Grade be 'A'.
 let tale Greeting be "Hi".
 
 [note: declaration of a list (legion)]
-let legion Scores hold 5.
+let legion measure Scores hold 5.
 
 [note: declaration with assignment (expression)]
 let measure Total be Romeo combined with 10.

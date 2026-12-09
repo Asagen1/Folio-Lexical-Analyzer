@@ -1,6 +1,6 @@
 [note: === PART 1: VALID FOLIO STATEMENTS (0 ERRORS) ===]
 let measure Romeo be 20.
-let legion Scores hold 5.
+let legion measure Scores hold 5.
 Romeo became Romeo combined with 10.
 hearken Romeo.
 speak the tale "Valid section passed!".
@@ -31,8 +31,9 @@ $invalid.
 let Romeo be 10.
 let measure 42 be 10.
 let measure Romeo 10.
-let legion 5 hold 10.
-let legion Scores be 5.
+let legion Scores hold 5.
+let legion measure 5 hold 10.
+let legion measure Scores be 5.
 
 [note: === PART 4: ASSIGNMENT & EXPRESSION ERRORS ===]
 Romeo 50.
