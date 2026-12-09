@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include "lexical_analyzer.h"
 #include "semantic_analyzer.h"
 
@@ -55,6 +56,10 @@ typedef struct {
     int errors;
     int warnings;
     FILE *report;
+    char *diagnostics;
+    size_t diagnostics_length;
+    size_t diagnostics_capacity;
+    int diagnostics_failed;
     Symbol *symbols;
     Symbol **tail;
     int allocation_failed;
@@ -85,8 +90,9 @@ static Node *read_tree(const char *path);
 
 // Types, diagnostics, and symbol lookup
 static const char *type_name(Type type);
-static void write_message_args(const Analysis *analysis, FILE *console, const char *format, va_list args);
-static void write_message(const Analysis *analysis, FILE *console, const char *format, ...);
+static int append_diagnostic(Analysis *analysis, const char *format, va_list args);
+static void write_message_args(Analysis *analysis, FILE *console, const char *format, va_list args);
+static void write_message(Analysis *analysis, FILE *console, const char *format, ...);
 static void report_error(Analysis *analysis, const Token *token, const char *format, ...);
 static Symbol *find_symbol(Analysis *analysis, const char *name);
 static Symbol *add_symbol(Analysis *analysis, const Token *name);
@@ -450,17 +456,42 @@ static const char *type_name(Type type) {
     return names[type];
 }
 
-static void write_message_args(const Analysis *analysis, FILE *console, const char *format, va_list args) {
-    if (analysis->report) {
-        va_list copy;
-        va_copy(copy, args);
-        vfprintf(analysis->report, format, copy);
-        va_end(copy);
+// Keep the terminal live while saving report diagnostics for after the table.
+static int append_diagnostic(Analysis *analysis, const char *format, va_list args) {
+    va_list copy;
+    va_copy(copy, args);
+    int length = vsnprintf(NULL, 0, format, copy);
+    va_end(copy);
+    if (length < 0 || (size_t)length >= SIZE_MAX - analysis->diagnostics_length) return 0;
+
+    size_t needed = analysis->diagnostics_length + (size_t)length + 1;
+    if (needed > analysis->diagnostics_capacity) {
+        size_t capacity = analysis->diagnostics_capacity ? analysis->diagnostics_capacity : 256;
+        while (capacity < needed && capacity <= SIZE_MAX / 2) capacity *= 2;
+        if (capacity < needed) capacity = needed;
+        char *buffer = realloc(analysis->diagnostics, capacity);
+        if (!buffer) return 0;
+        analysis->diagnostics = buffer;
+        analysis->diagnostics_capacity = capacity;
+    }
+
+    va_copy(copy, args);
+    int written = vsnprintf(analysis->diagnostics + analysis->diagnostics_length,
+                            (size_t)length + 1, format, copy);
+    va_end(copy);
+    if (written != length) return 0;
+    analysis->diagnostics_length += (size_t)length;
+    return 1;
+}
+
+static void write_message_args(Analysis *analysis, FILE *console, const char *format, va_list args) {
+    if (analysis->report && !analysis->diagnostics_failed) {
+        analysis->diagnostics_failed = !append_diagnostic(analysis, format, args);
     }
     vfprintf(console, format, args);
 }
 
-static void write_message(const Analysis *analysis, FILE *console, const char *format, ...) {
+static void write_message(Analysis *analysis, FILE *console, const char *format, ...) {
     va_list args;
     va_start(args, format);
     write_message_args(analysis, console, format, args);
@@ -878,12 +909,6 @@ static void report_unused_symbols(Analysis *analysis) {
 
 static void write_symbol_table(const Analysis *analysis) {
     FILE *report = analysis->report;
-    fputs("\nSEMANTIC SYMBOL TABLE\n", report);
-    if (!analysis->symbols) {
-        fputs("(no entries)\n", report);
-        return;
-    }
-
     int name_width = (int)strlen("Name");
     int type_width = (int)strlen("Type");
     for (const Symbol *symbol = analysis->symbols; symbol; symbol = symbol->next) {
@@ -902,6 +927,7 @@ static void write_symbol_table(const Analysis *analysis) {
     const char *row_format = "%-*s   %-*s   %-*s   %-*s   %-*s   %s\n";
     fprintf(report, row_format, widths[0], "Name", widths[1], "Type", widths[2], element_heading,
             widths[3], line_heading, widths[4], read_heading, "Entry");
+    if (!analysis->symbols) fputs("(no entries)\n", report);
 
     for (const Symbol *symbol = analysis->symbols; symbol; symbol = symbol->next) {
         const char *element = symbol->type == TYPE_LEGION ? type_name(symbol->element_type) : "-";
@@ -942,52 +968,63 @@ int semantic_analyze(const char *tree_file) {
     Node *root = read_tree(tree_file);
     Analysis analysis = {0};
     analysis.report = fopen(report_file, "w");
-    if (analysis.report) {
-        fprintf(analysis.report, "FOLIO SEMANTIC ANALYSIS\n\nInput: %s\n\nDIAGNOSTICS\n", tree_file);
-    } else {
+    if (!analysis.report) {
         fprintf(stderr, "Semantic output failure: could not open '%s' for writing.\n", report_file);
     }
 
-    if (!root) {
+    int tree_read = root != NULL;
+    if (tree_read) {
+        analysis.tail = &analysis.symbols;
+        analyze_node(&analysis, root);
+        report_unused_symbols(&analysis);
+        if (analysis.allocation_failed) {
+            write_message(&analysis, stderr, "Semantic analysis failure: unable to allocate symbol table.\n");
+        }
+    } else {
         write_message(&analysis, stderr, "Semantic input failure: incomplete or malformed %s.\n", tree_file);
-        if (analysis.report) {
-            fputs("\nRESULT\nSemantic analysis incomplete: parse tree could not be read or validated.\n",
-                  analysis.report);
-        }
-        close_report(analysis.report);
-        return -1;
     }
 
-    analysis.tail = &analysis.symbols;
-    analyze_node(&analysis, root);
-    report_unused_symbols(&analysis);
-    if (analysis.allocation_failed) {
-        write_message(&analysis, stderr, "Semantic analysis failure: unable to allocate symbol table.\n");
+    if (analysis.diagnostics_failed) {
+        fprintf(stderr, "Semantic output failure: could not save all diagnostics for '%s'.\n", report_file);
     }
 
+    int incomplete = !tree_read || analysis.allocation_failed || analysis.diagnostics_failed;
+    const char *summary = "Semantic analysis %s with %d error/s and %d warning/s.\n";
+    const char *status = incomplete || analysis.errors ? "failed" : "passed";
     if (analysis.report) {
-        if (!analysis.errors && !analysis.warnings && !analysis.allocation_failed) {
-            fputs("(none)\n", analysis.report);
+        if (tree_read) {
+            write_symbol_table(&analysis);
+            fputc('\n', analysis.report);
         }
-        write_symbol_table(&analysis);
-        fputs("\nRESULT\n", analysis.report);
+        if (analysis.diagnostics_length || analysis.diagnostics_failed) {
+            fputs("DIAGNOSTICS\n", analysis.report);
+            if (analysis.diagnostics_length) {
+                fwrite(analysis.diagnostics, 1, analysis.diagnostics_length, analysis.report);
+            }
+            if (analysis.diagnostics_failed) {
+                fputs("\nSemantic output failure: some diagnostics could not be saved.\n", analysis.report);
+            }
+            fputc('\n', analysis.report);
+        }
+        fputs("RESULT\n", analysis.report);
+        if (!tree_read) {
+            fputs("Semantic analysis incomplete: parse tree could not be read or validated.\n", analysis.report);
+        }
         if (analysis.allocation_failed) {
             fputs("Semantic analysis incomplete: symbol table allocation failed; entries may be missing.\n",
                   analysis.report);
         }
+        if (tree_read) fprintf(analysis.report, summary, status, analysis.errors, analysis.warnings);
     }
+    free(analysis.diagnostics);
     free_symbols(analysis.symbols);
     free_node(root);
 
-    const char *summary = "Semantic analysis %s with %d error/s and %d warning/s.\n";
-    const char *status = analysis.allocation_failed || analysis.errors ? "failed" : "passed";
-    if (analysis.report) {
-        fprintf(analysis.report, summary, status, analysis.errors, analysis.warnings);
-    }
     int report_written = close_report(analysis.report);
+    if (!tree_read) return -1;
     if (report_written) {
         printf("File \"%s\" created\n", report_file);
     }
     printf(summary, report_written ? status : "failed", analysis.errors, analysis.warnings);
-    return analysis.allocation_failed || !report_written ? -1 : analysis.errors;
+    return incomplete || !report_written ? -1 : analysis.errors;
 }
