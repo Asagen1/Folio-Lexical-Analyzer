@@ -4,11 +4,26 @@
 #include <stdarg.h>
 #include <stdint.h>
 #include "semantic_analyzer.h"
-#include "syntax_analyzer.h"
+#include "lexical_analyzer.h"
 
 static const char report_file[] = "Semantic Analysis.txt";
 
-typedef ParseNode Node;
+// The analyzer owns these nodes; they are built from the tree file text.
+typedef enum {
+    N_PROGRAM, N_STATEMENT, N_DECLARATION, N_INPUT, N_OUTPUT, N_ASSIGNMENT,
+    N_CONDITIONAL, N_ITERATIVE, N_EXPRESSION, N_OR, N_AND, N_REL, N_ADD,
+    N_MULT, N_UNARY, N_PRIMARY, N_MEMBER, N_SYNTAX_ERROR, N_ERROR_EXPR,
+    N_TERMINAL
+} NodeKind;
+
+typedef struct Node {
+    NodeKind kind;
+    Token token; // Terminals keep their printed text and tree-file line.
+    int invalid;
+    size_t count;
+    size_t capacity;
+    struct Node **children;
+} Node;
 
 typedef enum {
     TYPE_UNKNOWN, TYPE_MEASURE, TYPE_FRACTION, TYPE_TRUTH, TYPE_TALE,
@@ -44,12 +59,15 @@ typedef struct {
     int literal_zero;
 } Value;
 
-// Parse tree queries and validation
+// Parse tree file reader and validation
 static int kind_at(const Node *node, size_t i, NodeKind kind);
 static int token_at(const Node *node, size_t i, TokenType type);
 static Type primitive_type(TokenType type);
 static int valid_operator(NodeKind kind, TokenType type);
-static int valid_shape(const Node *node);
+static int shape_matches(const Node *node);
+static void normalize_tree(Node *node);
+static Node *read_tree_file(const char *path);
+static void free_node(Node *node);
 
 // Types, diagnostics, and symbol lookup
 static const char *type_name(Type type);
@@ -114,23 +132,15 @@ static int valid_operator(NodeKind kind, TokenType type) {
     }
 }
 
-// Check the in-memory parser contract before indexing statement children.
-static int valid_shape(const Node *node) {
+// Does one node's child list match the production its label names?
+static int shape_matches(const Node *node) {
     if (!node || node->kind < N_PROGRAM || node->kind > N_TERMINAL ||
         (node->count && !node->children)) return 0;
-    for (size_t i = 0; i < node->count; ++i) {
-        const Node *child = node->children[i];
-        if (!valid_shape(child)) return 0;
-        if (child->invalid && child->kind != N_STATEMENT && !node->invalid) return 0;
-    }
-    if (node->kind == N_SYNTAX_ERROR || node->kind == N_ERROR_EXPR)
-        return node->invalid && node->count == 0;
-    if (node->kind == N_TERMINAL) return !node->invalid && node->count == 0;
-    // A failed match can invalidate a node without adding a visible child.
-    if (node->invalid && node->kind != N_PROGRAM) return 1;
+    if (node->kind == N_SYNTAX_ERROR || node->kind == N_ERROR_EXPR ||
+        node->kind == N_TERMINAL) return node->count == 0;
     switch (node->kind) {
         case N_PROGRAM:
-            if (node->invalid || !node->count || !token_at(node, node->count - 1, TOK_EOF)) return 0;
+            if (!node->count || !token_at(node, node->count - 1, TOK_EOF)) return 0;
             for (size_t i = 0; i + 1 < node->count; ++i)
                 if (!kind_at(node, i, N_STATEMENT)) return 0;
             return 1;
@@ -214,6 +224,234 @@ static int valid_shape(const Node *node) {
         }
         default: return 0;
     }
+}
+
+// The file records labels only, so damage flags are rebuilt from the visible shape.
+static void normalize_tree(Node *node) {
+    for (size_t i = 0; i < node->count; ++i) normalize_tree(node->children[i]);
+    if (node->kind == N_SYNTAX_ERROR || node->kind == N_ERROR_EXPR) node->invalid = 1;
+    else if (node->kind == N_TERMINAL) node->invalid = node->count != 0;
+    else node->invalid = !shape_matches(node);
+    if (node->invalid) return;
+    for (size_t i = 0; i < node->count; ++i) {
+        // A damaged nested statement is recoverable; any other damaged child is not.
+        if (node->children[i]->invalid && node->children[i]->kind != N_STATEMENT) {
+            node->invalid = 1;
+            return;
+        }
+    }
+}
+
+typedef struct {
+    const char *text;
+    TokenType type;
+} WordToken;
+
+// Spellings the lexer accepts, so printed terminal text can regain its token type.
+static const WordToken word_tokens[] = {
+    {"let", TOK_KW_LET}, {"be", TOK_ASSIGN_BE}, {"became", TOK_ASSIGN_BECAME},
+    {"measure", TOK_KW_MEASURE}, {"fraction", TOK_KW_FRACTION},
+    {"truth", TOK_KW_TRUTH}, {"tale", TOK_KW_TALE}, {"letter", TOK_KW_LETTER},
+    {"legion", TOK_KW_LEGION}, {"hold", TOK_KW_HOLD}, {"member", TOK_KW_MEMBER},
+    {"of", TOK_KW_OF}, {"point", TOK_KW_POINT},
+    {"hearken", TOK_KW_HEARKEN}, {"speak", TOK_KW_SPEAK},
+    {"alas", TOK_KW_ALAS}, {"perchance", TOK_KW_PERCHANCE},
+    {"otherwise", TOK_KW_OTHERWISE}, {"whilst", TOK_KW_WHILST},
+    {"repeat", TOK_KW_REPEAT}, {"until", TOK_KW_UNTIL}, {"exeunt", TOK_KW_EXEUNT},
+    {"combined", TOK_OP_COMBINED}, {"without", TOK_OP_WITHOUT},
+    {"magnified", TOK_OP_MAGNIFIED}, {"parted", TOK_OP_PARTED},
+    {"remnant", TOK_OP_REMNANT}, {"vaulted", TOK_OP_VAULTED},
+    {"grounded", TOK_OP_GROUNDED},
+    {"matches", TOK_REL_MATCHES}, {"belies", TOK_REL_BELIES},
+    {"greater than", TOK_REL_GREATER_THAN}, {"less than", TOK_REL_LESS_THAN},
+    {"at least", TOK_REL_AT_LEAST}, {"at most", TOK_REL_AT_MOST},
+    {"and", TOK_LOG_AND}, {"or", TOK_LOG_OR}, {"nay", TOK_LOG_NAY},
+    {"aye", TOK_AYE}, {"naught", TOK_NAUGHT}
+};
+
+// Lowercase and collapse blanks so "Greater   Than" still matches "greater than".
+static void fold_word(const char *text, char *folded, size_t size) {
+    size_t used = 0;
+    int pending_blank = 0;
+    for (; *text; ++text) {
+        if (*text == ' ' || *text == '\t') {
+            pending_blank = used > 0;
+            continue;
+        }
+        if (used + 2 > size) break;
+        if (pending_blank) folded[used++] = ' ';
+        pending_blank = 0;
+        folded[used++] = (*text >= 'A' && *text <= 'Z') ? (char)(*text + ('a' - 'A')) : *text;
+    }
+    folded[used] = '\0';
+}
+
+static void classify_terminal(Token *token) {
+    const char *text = token->lexeme;
+    size_t length = strlen(text);
+    if (length == 1 && text[0] == '.') { token->type = TOK_PERIOD; return; }
+    if (length == 1 && text[0] == ',') { token->type = TOK_COMMA; return; }
+    if (length > 0 && text[0] == '"') { token->type = TOK_TALE_LIT; return; }
+    if (length > 0 && text[0] == '\'') { token->type = TOK_LETTER_LIT; return; }
+    int digits = length > 0;
+    for (size_t i = 0; i < length && digits; ++i)
+        if (text[i] < '0' || text[i] > '9') digits = 0;
+    if (digits) { token->type = TOK_MEASURE_LIT; return; }
+    char word[64];
+    fold_word(text, word, sizeof(word));
+    for (size_t i = 0; i < sizeof(word_tokens) / sizeof(word_tokens[0]); ++i) {
+        if (strcmp(word, word_tokens[i].text) == 0) { token->type = word_tokens[i].type; return; }
+    }
+    token->type = TOK_IDENTIFIER;
+}
+
+static int kind_from_label(const char *label, NodeKind *kind) {
+    static const struct { const char *text; NodeKind kind; } labels[] = {
+        {"<program>", N_PROGRAM}, {"<statement>", N_STATEMENT},
+        {"<declaration_stmt>", N_DECLARATION}, {"<input_stmt>", N_INPUT},
+        {"<output_stmt>", N_OUTPUT}, {"<assignment_stmt>", N_ASSIGNMENT},
+        {"<conditional_stmt>", N_CONDITIONAL}, {"<iterative_stmt>", N_ITERATIVE},
+        {"<expression>", N_EXPRESSION}, {"<or_expr>", N_OR}, {"<and_expr>", N_AND},
+        {"<rel_expr>", N_REL}, {"<add_expr>", N_ADD}, {"<mult_expr>", N_MULT},
+        {"<unary_expr>", N_UNARY}, {"<primary_expr>", N_PRIMARY},
+        {"<member_access>", N_MEMBER}, {"<syntax_error>", N_SYNTAX_ERROR},
+        {"<error_expr>", N_ERROR_EXPR}
+    };
+    for (size_t i = 0; i < sizeof(labels) / sizeof(labels[0]); ++i) {
+        if (strcmp(label, labels[i].text) == 0) { *kind = labels[i].kind; return 1; }
+    }
+    return 0;
+}
+
+static Node *create_tree_node(int line, const char *label) {
+    Node *node = calloc(1, sizeof(*node));
+    if (!node) return NULL;
+    node->token.line = line;
+    if (label[0] == '<') {
+        if (!kind_from_label(label, &node->kind)) { free(node); return NULL; }
+        return node;
+    }
+    node->kind = N_TERMINAL;
+    if (strlen(label) >= sizeof(node->token.lexeme)) { free(node); return NULL; }
+    strcpy(node->token.lexeme, label);
+    classify_terminal(&node->token);
+    return node;
+}
+
+static int attach_child(Node *parent, Node *child) {
+    if (parent->count == parent->capacity) {
+        size_t capacity = parent->capacity ? parent->capacity * 2 : 4;
+        Node **grown = realloc(parent->children, capacity * sizeof(*grown));
+        if (!grown) return 0;
+        parent->children = grown;
+        parent->capacity = capacity;
+    }
+    parent->children[parent->count++] = child;
+    return 1;
+}
+
+static void free_node(Node *node) {
+    if (!node) return;
+    for (size_t i = 0; i < node->count; ++i) free_node(node->children[i]);
+    free(node->children);
+    free(node);
+}
+
+#define TREE_LINE_MAX 1024
+#define TREE_DEPTH_MAX 128
+#define TREE_NODE_MAX 200000
+
+typedef struct {
+    FILE *file;
+    int line;
+    unsigned long nodes;
+} TreeReader;
+
+// 1 = complete record, 0 = clean end of file, -1 = unreadable or truncated.
+static int read_tree_line(TreeReader *reader, char *line, size_t size) {
+    if (!fgets(line, (int)size, reader->file)) return ferror(reader->file) ? -1 : 0;
+    size_t length = strlen(line);
+    if (length == 0 || line[length - 1] != '\n') return -1;
+    line[--length] = '\0';
+    if (length > 0 && line[length - 1] == '\r') line[--length] = '\0';
+    ++reader->line;
+    return 1;
+}
+
+// Decodes "label" for the root and the "|   `-- label" prefixes for children.
+static int split_prefix(const char *line, int *depth, const char **label) {
+    size_t position = 0;
+    int units = 0;
+    for (;;) {
+        if (strncmp(line + position, "|   ", 4) == 0) { position += 4; ++units; }
+        else if (strncmp(line + position, "    ", 4) == 0) { position += 4; ++units; }
+        else break;
+    }
+    if (strncmp(line + position, "|-- ", 4) == 0) { position += 4; *depth = units + 1; }
+    else if (strncmp(line + position, "`-- ", 4) == 0) { position += 4; *depth = units + 1; }
+    else if (units == 0) *depth = 0;
+    else return 0;
+    *label = line + position;
+    return **label != '\0';
+}
+
+// Builds the analyzer's own tree from the printed lines; the file is never modified.
+static Node *read_tree_file(const char *path) {
+    FILE *file = fopen(path, "r");
+    if (!file) {
+        perror(path);
+        return NULL;
+    }
+    TreeReader reader = {file, 0, 0};
+    Node *parents[TREE_DEPTH_MAX + 1] = {0};
+    char line[TREE_LINE_MAX];
+    Node *root = NULL;
+    int status = 1;
+    int read_status;
+    while ((read_status = read_tree_line(&reader, line, sizeof(line))) == 1) {
+        int depth;
+        const char *label;
+        if (!split_prefix(line, &depth, &label) || depth > TREE_DEPTH_MAX ||
+            reader.nodes >= TREE_NODE_MAX) {
+            status = 0;
+            break;
+        }
+        Node *node = create_tree_node(reader.line, label);
+        if (!node) {
+            status = 0;
+            break;
+        }
+        if (!root) {
+            if (depth != 0 || node->kind == N_TERMINAL) { free_node(node); status = 0; break; }
+            root = node;
+        } else if (depth == 0 || !parents[depth - 1] || !attach_child(parents[depth - 1], node)) {
+            free_node(node);
+            status = 0;
+            break;
+        }
+        parents[depth] = node;
+        ++reader.nodes;
+    }
+    if (read_status != 0 || ferror(file) || fclose(file) != 0) status = 0;
+    if (!status || !root) {
+        free_node(root);
+        return NULL;
+    }
+
+    // The program's last child is the EOF terminal, printed without a token type.
+    if (root->kind == N_PROGRAM && root->count) {
+        Node *last = root->children[root->count - 1];
+        if (last->kind == N_TERMINAL && strcmp(last->token.lexeme, "EOF") == 0) {
+            last->token.type = TOK_EOF;
+            last->token.lexeme[0] = '\0';
+        }
+    }
+    normalize_tree(root);
+    if (root->kind != N_PROGRAM || root->invalid) {
+        free_node(root);
+        return NULL;
+    }
+    return root;
 }
 
 static const char *type_name(Type type) {
@@ -730,16 +968,15 @@ static int close_report(FILE *report) {
 }
 
 int semantic_analyze(const char *tree_file) {
-    const char *tree_name = "Parse Tree.txt";
-    const Node *root = tree_file && strcmp(tree_file, tree_name) == 0
-        ? parser_current_tree() : NULL;
+    const char *tree_name = tree_file ? tree_file : "Parse Tree.txt";
+    Node *root = read_tree_file(tree_name);
     Analysis analysis = {0};
     analysis.report = fopen(report_file, "w");
     if (!analysis.report) {
         fprintf(stderr, "Semantic output failure: could not open '%s' for writing.\n", report_file);
     }
 
-    int tree_valid = root && root->kind == N_PROGRAM && valid_shape(root);
+    int tree_valid = root != NULL;
     if (tree_valid) {
         analysis.tail = &analysis.symbols;
         analyze_node(&analysis, root);
@@ -749,8 +986,7 @@ int semantic_analyze(const char *tree_file) {
         }
     } else {
         write_message(&analysis, stderr,
-                      "Semantic input failure: no valid in-memory parse tree for '%s'.\n",
-                      tree_file ? tree_file : tree_name);
+                      "Semantic input failure: incomplete or malformed '%s'.\n", tree_name);
     }
 
     if (analysis.diagnostics_failed) {
@@ -777,7 +1013,8 @@ int semantic_analyze(const char *tree_file) {
         }
         fputs("RESULT\n", analysis.report);
         if (!tree_valid) {
-            fputs("Semantic analysis incomplete: no valid current parse tree.\n", analysis.report);
+            fputs("Semantic analysis incomplete: parse tree could not be read or validated.\n",
+                  analysis.report);
         }
         if (analysis.allocation_failed) {
             fputs("Semantic analysis incomplete: symbol table allocation failed; entries may be missing.\n",
@@ -787,6 +1024,7 @@ int semantic_analyze(const char *tree_file) {
     }
     free(analysis.diagnostics);
     free_symbols(analysis.symbols);
+    free_node(root);
 
     int report_written = close_report(analysis.report);
     if (!tree_valid) return -1;
