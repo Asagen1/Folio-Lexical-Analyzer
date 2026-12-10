@@ -10,26 +10,29 @@ static int row_index = 0; // tracks the row of symbol table
 static int in_panic = 0;
 static int input_failed = 0;
 static int allocation_failed = 0;
+static ParseNode *current_tree = NULL;
 
-// Node structure for building the concrete Parse Tree
-typedef struct ParseNode {
-    char label[256];
-    struct ParseNode **children;
-    int child_count;
-    int child_cap;
-    int terminal;
-    int invalid;
-    Token token;
-} ParseNode;
+static const char *const node_labels[] = {
+    [N_PROGRAM] = "<program>", [N_STATEMENT] = "<statement>",
+    [N_DECLARATION] = "<declaration_stmt>", [N_INPUT] = "<input_stmt>",
+    [N_OUTPUT] = "<output_stmt>", [N_ASSIGNMENT] = "<assignment_stmt>",
+    [N_CONDITIONAL] = "<conditional_stmt>", [N_ITERATIVE] = "<iterative_stmt>",
+    [N_EXPRESSION] = "<expression>", [N_OR] = "<or_expr>", [N_AND] = "<and_expr>",
+    [N_REL] = "<rel_expr>", [N_ADD] = "<add_expr>", [N_MULT] = "<mult_expr>",
+    [N_UNARY] = "<unary_expr>", [N_PRIMARY] = "<primary_expr>",
+    [N_MEMBER] = "<member_access>", [N_SYNTAX_ERROR] = "<syntax_error>",
+    [N_ERROR_EXPR] = "<error_expr>"
+};
 
 // Tree building and token handling
-static ParseNode *create_node(const char *label);
+static ParseNode *create_node(NodeKind kind);
 static void add_child(ParseNode *parent, ParseNode *child);
 static ParseNode *terminal_node(Token token);
-static void recovery_marker(ParseNode *parent, const char *label, Token token);
-static int print_parse_tree(FILE *out, const ParseNode *node, const char *prefix,
-                            int is_last, int depth, unsigned long *count);
+static void recovery_marker(ParseNode *parent, NodeKind kind);
+static int print_parse_tree(FILE *out, const ParseNode *node, char prefix[1024],
+                            size_t prefix_length, int is_last, int is_root);
 static void free_parse_tree(ParseNode *node);
+static void clear_current_tree(void);
 static void trim(char *str);
 static TokenType string_to_token_type(const char *str);
 static void advance_parser(void);
@@ -59,17 +62,10 @@ static ParseNode *parse_mult_expr(void);
 static ParseNode *parse_unary_expr(void);
 static ParseNode *parse_primary_expr(void);
 
-// Creates a new parse tree node with the given rule or terminal label
-static ParseNode *create_node(const char *label) {
-    ParseNode *node = (ParseNode *)malloc(sizeof(ParseNode));
+static ParseNode *create_node(NodeKind kind) {
+    ParseNode *node = calloc(1, sizeof(*node));
     if (!node) { allocation_failed = 1; return NULL; }
-    strncpy(node->label, label ? label : "", sizeof(node->label) - 1);
-    node->label[sizeof(node->label) - 1] = '\0';
-    node->children = NULL;
-    node->child_count = 0;
-    node->child_cap = 0;
-    node->terminal = 0;
-    node->invalid = 0;
+    node->kind = kind;
     node->token = current_token;
     return node;
 }
@@ -77,68 +73,81 @@ static ParseNode *create_node(const char *label) {
 // Attaches a child node to a parent parse tree node
 static void add_child(ParseNode *parent, ParseNode *child) {
     if (!parent || !child) { free_parse_tree(child); return; }
-    if (parent->child_count == parent->child_cap) {
-        int new_cap = (parent->child_cap == 0) ? 4 : parent->child_cap * 2;
-        ParseNode **grown = (ParseNode **)realloc(parent->children, (size_t)new_cap * sizeof(ParseNode *));
+    if (parent->count == parent->capacity) {
+        size_t new_capacity = parent->capacity ? parent->capacity * 2 : 4;
+        ParseNode **grown = realloc(parent->children, new_capacity * sizeof(*grown));
         if (!grown) { allocation_failed = 1; free_parse_tree(child); return; }
         parent->children = grown;
-        parent->child_cap = new_cap;
+        parent->capacity = new_capacity;
     }
-    parent->children[parent->child_count++] = child;
+    parent->children[parent->count++] = child;
     // A failed nested statement must not poison its valid siblings or guard.
-    if (child->invalid && strcmp(child->label, "<statement>") != 0)
+    if (child->invalid && child->kind != N_STATEMENT)
         parent->invalid = 1;
 }
 
 static ParseNode *terminal_node(Token token) {
-    ParseNode *node = create_node(token.lexeme);
-    if (node) { node->terminal = 1; node->token = token; }
+    ParseNode *node = create_node(N_TERMINAL);
+    if (node) node->token = token;
     return node;
 }
 
-static void recovery_marker(ParseNode *parent, const char *label, Token token) {
-    ParseNode *marker = create_node(label);
-    if (marker) { marker->invalid = 1; marker->token = token; }
-    if (parent) parent->invalid = 1;
+static void recovery_marker(ParseNode *parent, NodeKind kind) {
+    ParseNode *marker = create_node(kind);
+    if (marker) marker->invalid = 1;
     add_child(parent, marker);
 }
 
-// Prints the parse tree recursively to an output file using ASCII branches
-static int print_parse_tree(FILE *out, const ParseNode *node, const char *prefix,
-                            int is_last, int depth, unsigned long *count) {
-    if (!node || depth > 128) return 0;
-    if (depth) fprintf(out, "%s%s", prefix, is_last ? "`-- " : "|-- ");
-    if (node->terminal) {
-        fprintf(out, "@T %d %s %d \"", (int)node->token.type,
-                token_type_to_string(node->token.type), node->token.line);
-        for (const unsigned char *p = (const unsigned char *)node->token.lexeme; *p; ++p) {
-            if (*p < 32 || *p > 126 || *p == '"' || *p == '\\')
-                fprintf(out, "\\x%02X", (unsigned)*p);
-            else fputc(*p, out);
+// Keep the public tree label-only; semantics receives the full tokens separately.
+static int print_parse_tree(FILE *out, const ParseNode *node, char prefix[1024],
+                            size_t prefix_length, int is_last, int is_root) {
+    if (!is_root) fprintf(out, "%s%s", prefix, is_last ? "`-- " : "|-- ");
+    if (node->kind == N_TERMINAL) {
+        if (node->token.type == TOK_EOF) {
+            fputs("EOF\n", out);
+        } else {
+            // The old parser copied 255 bytes including the leading table space.
+            char label[255];
+            snprintf(label, sizeof(label), "%.254s", node->token.lexeme);
+            trim(label);
+            fprintf(out, "%s\n", label);
         }
-        fprintf(out, "\"\n");
     } else {
-        fprintf(out, "@N %s %d %d %d\n", node->label, node->token.line,
-                node->invalid, node->child_count);
+        fprintf(out, "%s\n", node_labels[node->kind]);
     }
-    ++*count;
-    char next_prefix[520];
-    snprintf(next_prefix, sizeof(next_prefix), "%s%s", prefix,
-             depth ? (is_last ? "    " : "|   ") : "");
-    for (int i = 0; i < node->child_count; i++)
-        if (!print_parse_tree(out, node->children[i], next_prefix,
-                              i == node->child_count - 1, depth + 1, count)) return 0;
+    size_t child_prefix_length = prefix_length;
+    if (!is_root) {
+        // Match the old 1024-byte prefix buffer without allocating it at each level.
+        size_t available = 1023 - prefix_length;
+        size_t added = available < 4 ? available : 4;
+        memcpy(prefix + prefix_length, is_last ? "    " : "|   ", added);
+        child_prefix_length += added;
+        prefix[child_prefix_length] = '\0';
+    }
+    for (size_t i = 0; i < node->count && !ferror(out); ++i)
+        print_parse_tree(out, node->children[i], prefix, child_prefix_length,
+                         i + 1 == node->count, 0);
+    prefix[prefix_length] = '\0';
     return !ferror(out);
 }
 
 // Recursively frees all nodes in the parse tree
 static void free_parse_tree(ParseNode *node) {
     if (!node) return;
-    for (int i = 0; i < node->child_count; i++) {
+    for (size_t i = 0; i < node->count; ++i) {
         free_parse_tree(node->children[i]);
     }
     free(node->children);
     free(node);
+}
+
+static void clear_current_tree(void) {
+    free_parse_tree(current_tree);
+    current_tree = NULL;
+}
+
+const ParseNode *parser_current_tree(void) {
+    return current_tree;
 }
 
 //removes extra spaces/newlines in the symbol table 
@@ -282,7 +291,8 @@ static int match_node(ParseNode *parent, TokenType expected, const char *err_msg
         add_child(parent, terminal_node(saved));
         return 1;
     }
-    recovery_marker(parent, "<syntax_error>", saved);
+    // The original display tree did not add a leaf on a failed match.
+    if (parent) parent->invalid = 1;
     return 0;
 }
 
@@ -293,8 +303,16 @@ static int is_data_type(TokenType t) { //for declaration statement
 }
 
 
-// Entry point called from folio.c
 int parser(const char *symbol_table_file) {
+    static int cleanup_registered;
+    clear_current_tree();
+    if (!cleanup_registered) {
+        if (atexit(clear_current_tree) != 0) {
+            fprintf(stderr, "Parser failure: could not register parse tree cleanup.\n");
+            return -1;
+        }
+        cleanup_registered = 1;
+    }
     input_failed = allocation_failed = in_panic = 0;
     st_file = fopen(symbol_table_file, "r");
 
@@ -329,11 +347,8 @@ int parser(const char *symbol_table_file) {
     if (pt_file == NULL) {
         perror("Parse Tree.txt");
     } else {
-        unsigned long count = 0;
-        fprintf(pt_file, "FOLIO_TREE 1\n");
-        tree_written = print_parse_tree(pt_file, root, "", 1, 0, &count);
-        fprintf(pt_file, "END %lu\n", count);
-        if (ferror(pt_file)) tree_written = 0;
+        char prefix[1024] = "";
+        tree_written = print_parse_tree(pt_file, root, prefix, 0, 1, 1);
         if (fclose(pt_file) != 0) tree_written = 0;
         if (tree_written) {
             printf("File \"Parse Tree.txt\" created\n");
@@ -341,7 +356,8 @@ int parser(const char *symbol_table_file) {
             fprintf(stderr, "Parser output failure: incomplete Parse Tree.txt.\n");
         }
     }
-    free_parse_tree(root);
+    if (tree_written) current_tree = root;
+    else free_parse_tree(root);
 
     if (error_count == 0) {
         printf("\nSyntax analysis passed with 0 errors\n");
@@ -353,7 +369,7 @@ int parser(const char *symbol_table_file) {
 
 // <program> ::= { <statement> } EOF
 static ParseNode *parse_program(void) {
-    ParseNode *node = create_node("<program>");
+    ParseNode *node = create_node(N_PROGRAM);
     while (current_token.type != TOK_EOF) {
         add_child(node, parse_statement());
     }
@@ -363,7 +379,7 @@ static ParseNode *parse_program(void) {
 
 // Checks first token and routes to its corresponding grammar rule
 static ParseNode *parse_statement(void) {
-    ParseNode *node = create_node("<statement>");
+    ParseNode *node = create_node(N_STATEMENT);
     in_panic = 0;
     switch (current_token.type) {
         case TOK_KW_LET:
@@ -392,7 +408,7 @@ static ParseNode *parse_statement(void) {
                    current_token.line,
                    current_token.type == TOK_EOF ? "<EOF>" : current_token.lexeme);
             error_count++;
-            recovery_marker(node, "<syntax_error>", current_token);
+            recovery_marker(node, N_SYNTAX_ERROR);
             {
                 panic_recover();
                 // contiunues if stopped by a delimiter
@@ -414,7 +430,7 @@ static ParseNode *parse_statement(void) {
 // let <type> <name> be <expression>.
 // let legion <element_type> <name> hold <expression>.
 static ParseNode *parse_declaration_stmt(void) {
-    ParseNode *node = create_node("<declaration_stmt>");
+    ParseNode *node = create_node(N_DECLARATION);
     consume_as_leaf(node); // consumes "let"
     int is_legion = current_token.type == TOK_KW_LEGION;
     if (is_legion) {
@@ -442,12 +458,12 @@ static ParseNode *parse_declaration_stmt(void) {
 }
 
 static ParseNode *parse_input_stmt(void) {
-    ParseNode *node = create_node("<input_stmt>");
+    ParseNode *node = create_node(N_INPUT);
     consume_as_leaf(node); // consumes "hearken"
 
     if (current_token.type == TOK_KW_MEMBER) {
         // array member input: hearken member <expression> of <identifier>.
-        ParseNode *mem = create_node("<member_access>");
+        ParseNode *mem = create_node(N_MEMBER);
         consume_as_leaf(mem);
         add_child(mem, parse_expression());
 
@@ -470,7 +486,7 @@ static ParseNode *parse_input_stmt(void) {
 }
 
 static ParseNode *parse_output_stmt(void) {
-    ParseNode *node = create_node("<output_stmt>");
+    ParseNode *node = create_node(N_OUTPUT);
     consume_as_leaf(node); // consumes "speak"
 
     if (current_token.type == TOK_KW_TALE) {
@@ -483,7 +499,7 @@ static ParseNode *parse_output_stmt(void) {
 }
 
 static ParseNode *parse_assignment_stmt(void) {
-    ParseNode *node = create_node("<assignment_stmt>");
+    ParseNode *node = create_node(N_ASSIGNMENT);
     consume_as_leaf(node); // consumes identifier
 
     if (!match_node(node, TOK_ASSIGN_BECAME, "Keyword 'became' expected after identifier.")) return node;
@@ -494,7 +510,7 @@ static ParseNode *parse_assignment_stmt(void) {
 }
 
 static ParseNode *parse_conditional_stmt(void) {
-    ParseNode *node = create_node("<conditional_stmt>");
+    ParseNode *node = create_node(N_CONDITIONAL);
     consume_as_leaf(node); // consumes "alas"
     add_child(node, parse_expression());
 
@@ -537,7 +553,7 @@ static ParseNode *parse_conditional_stmt(void) {
 }
 
 static ParseNode *parse_iterative_stmt(void) {
-    ParseNode *node = create_node("<iterative_stmt>");
+    ParseNode *node = create_node(N_ITERATIVE);
     if (current_token.type == TOK_KW_WHILST) {
         consume_as_leaf(node); // consumes "whilst"
         add_child(node, parse_expression());
@@ -573,14 +589,14 @@ static ParseNode *parse_iterative_stmt(void) {
 
 // Top-level expression
 static ParseNode *parse_expression(void) {
-    ParseNode *node = create_node("<expression>");
+    ParseNode *node = create_node(N_EXPRESSION);
     add_child(node, parse_or_expr());
     return node;
 }
 
 // Logical OR
 static ParseNode *parse_or_expr(void) {
-    ParseNode *node = create_node("<or_expr>");
+    ParseNode *node = create_node(N_OR);
     add_child(node, parse_and_expr());
 
     while (current_token.type == TOK_LOG_OR) {
@@ -592,7 +608,7 @@ static ParseNode *parse_or_expr(void) {
 
 // Logical AND
 static ParseNode *parse_and_expr(void) {
-    ParseNode *node = create_node("<and_expr>");
+    ParseNode *node = create_node(N_AND);
     add_child(node, parse_rel_expr());
 
     while (current_token.type == TOK_LOG_AND) {
@@ -604,7 +620,7 @@ static ParseNode *parse_and_expr(void) {
 
 // Relational operators
 static ParseNode *parse_rel_expr(void) {
-    ParseNode *node = create_node("<rel_expr>");
+    ParseNode *node = create_node(N_REL);
     add_child(node, parse_add_expr());
 
     while (current_token.type == TOK_REL_MATCHES      ||
@@ -621,7 +637,7 @@ static ParseNode *parse_rel_expr(void) {
 
 // Addition, subtraction
 static ParseNode *parse_add_expr(void) {
-    ParseNode *node = create_node("<add_expr>");
+    ParseNode *node = create_node(N_ADD);
     add_child(node, parse_mult_expr());
 
     while (current_token.type == TOK_OP_COMBINED ||
@@ -634,7 +650,7 @@ static ParseNode *parse_add_expr(void) {
 
 // Multiplication, division, modulo
 static ParseNode *parse_mult_expr(void) {
-    ParseNode *node = create_node("<mult_expr>");
+    ParseNode *node = create_node(N_MULT);
     add_child(node, parse_unary_expr());
 
     while (current_token.type == TOK_OP_MAGNIFIED ||
@@ -650,7 +666,7 @@ static ParseNode *parse_mult_expr(void) {
 
 // Unary operators
 static ParseNode *parse_unary_expr(void) {
-    ParseNode *node = create_node("<unary_expr>");
+    ParseNode *node = create_node(N_UNARY);
     if (current_token.type == TOK_LOG_NAY) {
         consume_as_leaf(node); // consumes 'nay'
         add_child(node, parse_unary_expr());
@@ -662,7 +678,7 @@ static ParseNode *parse_unary_expr(void) {
 
 // Operands (literals, identifiers, fraction, member access)
 static ParseNode *parse_primary_expr(void) {
-    ParseNode *node = create_node("<primary_expr>");
+    ParseNode *node = create_node(N_PRIMARY);
     switch (current_token.type) {
         case TOK_IDENTIFIER:
         case TOK_TALE_LIT:
@@ -682,7 +698,7 @@ static ParseNode *parse_primary_expr(void) {
             break;
 
         case TOK_KW_MEMBER: {
-            ParseNode *mem = create_node("<member_access>");
+            ParseNode *mem = create_node(N_MEMBER);
             consume_as_leaf(mem); // consumes "member"
             add_child(mem, parse_expression());
 
@@ -700,7 +716,7 @@ static ParseNode *parse_primary_expr(void) {
                    current_token.line,
                    current_token.type == TOK_EOF ? "<EOF>" : current_token.lexeme);
             error_count++;
-            recovery_marker(node, "<error_expr>", current_token);
+            recovery_marker(node, N_ERROR_EXPR);
             panic_recover();
             break;
     }
